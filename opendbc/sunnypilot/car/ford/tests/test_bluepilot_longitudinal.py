@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace as NS
 
 from opendbc.car.ford.values import CarControllerParams
-from opendbc.sunnypilot.car.ford.bluepilot.longitudinal_ext import LongitudinalExt
+from opendbc.sunnypilot.car.ford.bluepilot.longitudinal_ext import COAST_DOWNHILLS_ACTIVE, LongitudinalExt, coasting
 
 MPH = 0.44704
 
@@ -110,6 +110,22 @@ class TestLongitudinalExt(unittest.TestCase):
     _, gas, brake, _ = self.run_at(40, -1.0, 0.4)
     self.assertTrue(brake)
     self.assertEqual(gas, CarControllerParams.INACTIVE_GAS)
+
+  def test_coast_downhills_releases_brake_latch_and_suppresses_pitch_braking(self):
+    # absent param (older host / setting off) reads False
+    self.assertFalse(coasting(NS(params=[])))
+    self.assertTrue(coasting(NS(params=[NS(key=COAST_DOWNHILLS_ACTIVE, value=b"1")])))
+
+    # latch brakes on a descent first, then coasting at 0 m/s^2 drops brake/precharge even with -0.5 m/s^2 slope
+    _, _, brake, precharge = self.run_at(40, -0.5, CarControllerParams.INACTIVE_GAS, pitch=-0.5)
+    self.assertTrue(brake and precharge)
+    _, gas, brake, precharge = self.run_at(40, 0.0, 0.0, pitch=-0.5, **{COAST_DOWNHILLS_ACTIVE: b"1"})
+    self.assertFalse(brake or precharge)
+    self.assertEqual(gas, 0.0)
+
+    # negative accel request still brakes even if coasting flag were published
+    _, _, brake, precharge = self.run_at(40, -0.5, CarControllerParams.INACTIVE_GAS, pitch=-0.5, **{COAST_DOWNHILLS_ACTIVE: b"1"})
+    self.assertTrue(brake and precharge)
 
 
 if __name__ == '__main__':
