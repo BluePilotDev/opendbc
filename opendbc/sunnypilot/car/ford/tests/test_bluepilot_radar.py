@@ -43,10 +43,18 @@ class TestSteerAssistRadar(unittest.TestCase):
     self.assertEqual(self.pts[0].trackId, 2)
 
   def test_speed_from_distance_when_unreported(self):
-    self.radar.update(msg(30.0, v_long=0.0), self.pts)
-    self.radar.update(msg(30.5, v_long=0.0), self.pts)
-    self.radar.update(msg(31.0, v_long=0.0), self.pts)
-    self.assertAlmostEqual(self.pts[0].vRel, 1.0, places=4)  # sum of the distance changes
+    # +1.0 m/s (+0.05 m per 20 Hz frame) normalized immediately; 6-frame (0.30 s) window settles a step in 6 frames
+    self.assertEqual(self.radar.v_rel_history.maxlen, 6)
+    d = 30.0
+    self.radar.update(msg(d, v_long=0.0), self.pts)
+    for _ in range(6):
+      d += 0.05
+      self.radar.update(msg(d, v_long=0.0), self.pts)
+      self.assertAlmostEqual(self.pts[0].vRel, 1.0, places=4)
+    for _ in range(6):
+      d += 0.10
+      self.radar.update(msg(d, v_long=0.0), self.pts)
+    self.assertAlmostEqual(self.pts[0].vRel, 2.0, places=4)
     self.assertEqual(self.pts[0].trackId, 0)
 
 

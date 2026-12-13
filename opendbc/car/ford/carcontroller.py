@@ -56,6 +56,7 @@ class CarController(CarControllerBase):
     self.anti_overshoot_curvature_last = 0
     self.accel = 0.0
     self.gas = 0.0
+    self.actuated_accel = 0.0  # BluePilot: last longitudinal command actually sent (propulsion or braking)
     self.brake_request = False
     self.main_on_last = False
     self.lkas_enabled_last = False
@@ -165,7 +166,9 @@ class CarController(CarControllerBase):
 
         # The stock system has been seen rate limiting the brake accel to 5 m/s^3,
         # however even 3.5 m/s^3 causes some overshoot with a step response.
-        accel = max(accel, self.accel - (3.5 * CarControllerParams.ACC_CONTROL_STEP * DT_CTRL))
+        # BluePilot: start the brake ramp from at most 0 m/s^2 so braking from positive propulsion does not waste time crossing zero
+        accel = max(accel, min(self.accel, 0.0) - (3.5 * CarControllerParams.ACC_CONTROL_STEP * DT_CTRL))
+        # End BluePilot
 
       accel = float(np.clip(accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
       gas = float(np.clip(gas, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
@@ -195,6 +198,9 @@ class CarController(CarControllerBase):
 
       self.accel = accel
       self.gas = gas
+      # BluePilot: actual longitudinal command sent (propulsion when propelling, else brake request)
+      self.actuated_accel = gas if (not brake_actuate and gas != CarControllerParams.INACTIVE_GAS) else accel
+      # End BluePilot
 
     ### ui ###
     # BluePilot (bp-full): BP7's cluster display replaces upstream's UI block (sunnypilot/car/ford/bluepilot/hud_ext.py)
@@ -204,7 +210,7 @@ class CarController(CarControllerBase):
 
     new_actuators = actuators.as_builder()
     new_actuators.curvature = self.apply_curvature_last
-    new_actuators.accel = self.accel
+    new_actuators.accel = self.actuated_accel  # BluePilot: actual longitudinal command sent
     new_actuators.gas = self.gas
 
     self.frame += 1

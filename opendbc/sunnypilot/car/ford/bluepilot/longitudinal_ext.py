@@ -1,10 +1,11 @@
 """
 BluePilot (full BluePilot only): Ford highway following, from BluePilot 7.
 
-On top of upstream's accel/gas, above 50 mph (off again below 45) it classifies the lead as gaining,
-pacing or trailing and limits gas and accel for each, rate-limits the start of braking unless a
-collision is close, and replaces upstream's brake request with separate brake and pre-charge
-hysteresis. Applies only while openpilot longitudinal is active.
+On top of upstream's accel/gas, above 50 mph (off again below 45) with a lead faster than 40 mph,
+it classifies the lead as gaining, pacing or trailing and limits gas for each while passing
+openpilot's requested braking straight through, with brake hysteresis. With no lead, openpilot's
+requested braking (VTSC/MTSC/SLA/downhill/e2e) and pitch-compensated brake hysteresis pass through
+unchanged. Applies only while openpilot longitudinal is active.
 
 Called at 50 Hz from the longitudinal block of opendbc/car/ford/carcontroller.py. The lead comes
 from CarControlSP.leadOne (sunnypilot copies radarState.leadOne into it); the settings from
@@ -22,20 +23,17 @@ BPX_LONG_PARAMS = {
 }
 
 MAX_URBAN_SPEED_MPH = 45.0
-FOLLOWING_ACCEL_ROC = 0.002  # max accel change per step in following mode
 
-# brake and pre-charge hysteresis, m/s^2
+# brake hysteresis, m/s^2 (pre-charge follows the brake bit)
 BRAKE_ACTUATE_TARGET = -0.14
 BRAKE_ACTUATE_RELEASE = -0.06
-PRECHARGE_ACTUATE_TARGET = -0.12
-PRECHARGE_ACTUATE_RELEASE = -0.06
 
 
 class LongitudinalExt:
   def __init__(self):
-    self.bp_accel_last = 0.0
     self.bp_speed_allow = False
     self.op_brake_actuate_last = False
+    self.bp_brake_actuate_last = False
 
   def update(self, CC, CC_SP, CS, op_accel: float, op_gas: float, accel_due_to_pitch: float):
     """Returns (accel, gas, brake_actuate, precharge_actuate) for the ACCDATA message."""
@@ -70,14 +68,8 @@ class LongitudinalExt:
           lead_time_sec = float(lead.dRel) / v_ego
       lead_time_sec = float(np.clip(lead_time_sec, 0.0, 999.0))
 
-      ttc_sec = 120.0
-      if lead is not None:
-        ttc_sec = float(lead.dRel) / -v_rel if (lead.dRel > 0 and v_rel < 0) else 60.0
-      ttc_sec = float(np.clip(ttc_sec, 0.2, 120.0))
-
-      # gas/accel limits by lead state: gaining, pacing or trailing
+      # gas limits by lead state: gaining, pacing or trailing; braking (op_accel) is never clamped
       min_gas = max_gas = op_gas
-      min_accel = max_accel = op_accel
       if lead is not None:
         if v_rel < -0.1:  # gaining: no gas within 1.5 s
           if lead_time_sec < 1.5:
@@ -87,27 +79,23 @@ class LongitudinalExt:
           # below 0, and the clip below would then send that negative cap as the gas request
           min_gas = 0.0
           max_gas = max(min_gas, 0.2 + accel_due_to_pitch)
-      else:
-        # BP7 behavior, kept for the port: with no lead, accel is held at 0 (no braking) while BP
-        # longitudinal applies (#16 follow-up)
-        min_accel = max_accel = 0
 
       bp_gas = float(np.clip(op_gas, min_gas, max_gas))
-      bp_accel = float(np.clip(op_accel, min_accel, max_accel))
+      bp_accel = op_accel  # pass openpilot's accel through without distant-lead rate clamping
 
-      # dampen the initial brake hit unless a collision is close
-      if ttc_sec > 8.0 and lead_time_sec > 0.5:
-        bp_accel = float(np.clip(bp_accel, self.bp_accel_last - FOLLOWING_ACCEL_ROC, 999))
+      bp_brake_actuate = self.bp_brake_actuate_last  # BP brake bit with -0.14 / -0.06 m/s^2 hysteresis
+      if bp_accel > BRAKE_ACTUATE_RELEASE or not CC.longActive:
+        bp_brake_actuate = False
+      elif bp_accel < BRAKE_ACTUATE_TARGET:
+        bp_brake_actuate = True
 
-      bp_brake_actuate = bp_accel < BRAKE_ACTUATE_TARGET
-      bp_precharge_actuate = bp_accel < PRECHARGE_ACTUATE_TARGET
-
+      # use BP's gas limits only above 50 mph, no driver gas/brake, and with a lead faster than 40 mph;
+      # with no lead, openpilot's braking (VTSC/MTSC/SLA/downhill/e2e) and pitch-compensated hysteresis pass through
       apply_bp_long = (self.bp_speed_allow and not CS.out.gasPressed and not CS.out.brakePressed and
-                       (lead is None or v_lead * 2.23694 > 40.0))
+                       lead is not None and v_lead * 2.23694 > 40.0)
       if apply_bp_long and CC.longActive:
         accel, gas = bp_accel, bp_gas
-        brake_actuate, precharge_actuate = bp_brake_actuate, bp_precharge_actuate
-      self.bp_accel_last = bp_accel
+        brake_actuate = precharge_actuate = bp_brake_actuate
 
     # no brake and gas at the same time
     if brake_actuate:
@@ -119,4 +107,5 @@ class LongitudinalExt:
       gas = float(np.clip(gas, CarControllerParams.MIN_GAS, CarControllerParams.ACCEL_MAX))
 
     self.op_brake_actuate_last = op_brake_actuate
+    self.bp_brake_actuate_last = brake_actuate
     return accel, gas, brake_actuate, precharge_actuate

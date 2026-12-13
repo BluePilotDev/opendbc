@@ -4,6 +4,7 @@ from types import SimpleNamespace as NS
 
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, gen_empty_fingerprint, structs
+from opendbc.car.ford.carstate import CarState
 from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.interface import CarInterface
 from opendbc.car.ford.values import CAR, DBC, CarControllerParams
@@ -98,16 +99,34 @@ class TestLongitudinalExt(unittest.TestCase):
     _, gas, _, _ = self.run_at(55, 1.0, 1.0, lead)
     self.assertEqual(gas, 1.0)
 
-  def test_braking_ramps_in(self):
-    lead = dict(dRel=60.0, vRel=-1.0, vLead=24.0)  # far, slow closing: rate limit applies
-    accel, _, _, _ = self.run_at(55, -1.0, CarControllerParams.INACTIVE_GAS, lead)
-    self.assertAlmostEqual(accel, -0.002)
+  def test_distant_lead_and_no_lead_braking_pass_through(self):
+    # distant slow-closing lead above 50 mph: braking passes through without 0.10 m/s^3 clamping
+    lead = dict(dRel=60.0, vRel=-1.0, vLead=24.0)
+    accel, gas, brake, precharge = self.run_at(55, -1.0, CarControllerParams.INACTIVE_GAS, lead)
+    self.assertAlmostEqual(accel, -1.0)
+    self.assertTrue(brake and precharge)
+    self.assertEqual(gas, CarControllerParams.INACTIVE_GAS)
 
-  def test_no_lead_holds_accel(self):
-    # BP7 behavior, ported as-is (#16 follow-up)
-    accel, _, brake, _ = self.run_at(55, -1.0, CarControllerParams.INACTIVE_GAS, frames=3)
-    self.assertEqual(accel, 0.0)
-    self.assertFalse(brake)
+    # no lead above 50 mph and in the 45-50 mph hysteresis band: VTSC/MTSC/SLA/downhill/e2e braking passes through
+    for mph, req in ((55, -1.0), (47, -0.8)):
+      accel, gas, brake, precharge = self.run_at(mph, req, CarControllerParams.INACTIVE_GAS, frames=3)
+      self.assertEqual(accel, req)
+      self.assertTrue(brake and precharge)
+      self.assertEqual(gas, CarControllerParams.INACTIVE_GAS)
+
+    # downhill compensation also works above 50 mph with no lead
+    self.ext = LongitudinalExt()
+    _, _, brake, _ = self.run_at(55, -0.1, CarControllerParams.INACTIVE_GAS, pitch=-0.5)
+    self.assertTrue(brake)
+
+  def test_bp_long_brake_hysteresis(self):
+    lead = dict(dRel=50.0, vRel=-0.5, vLead=24.0)
+    _, _, brake, precharge = self.run_at(55, -0.2, CarControllerParams.INACTIVE_GAS, lead)
+    self.assertTrue(brake and precharge)
+    _, _, brake, precharge = self.run_at(55, -0.1, CarControllerParams.INACTIVE_GAS, lead)
+    self.assertTrue(brake and precharge)
+    _, _, brake, precharge = self.run_at(55, -0.05, CarControllerParams.INACTIVE_GAS, lead)
+    self.assertFalse(brake or precharge)
 
   def test_disabled_is_upstream_accel(self):
     lead = dict(dRel=30.0, vRel=-2.0, vLead=28.0)
@@ -165,6 +184,76 @@ class TestCameraAebTorqueCut(unittest.TestCase):
         self.assertTrue(any(bit for bit, _ in sent))
         for bit, out in sent:
           self.assertEqual(out, bit)
+
+  def test_camera_dropout_clears_after_200ms(self):
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[0][0x5A] = 8
+    CP = CarInterface.get_params(CAR.FORD_F_150_MK14, fingerprint, [], True, False, False)
+    CI = CarInterface(CP, structs.CarParamsSP())
+    assert isinstance(CI.CS, CarState)
+    packer = CANPacker(DBC[CAR.FORD_F_150_MK14][Bus.pt])
+    can = CanBus(CP)
+    CC = structs.CarControl(enabled=True, longActive=True).as_reader()
+    t = 0
+    for _ in range(4):
+      t += 10_000_000
+      CI.update([(t, [packer.make_can_msg("ACCDATA", can.camera, {"CmbbEngTqMn_B_Rq": 1})])])
+    self.assertTrue(CI.CS.stock_aeb_torque_cut)
+    # 19 frames (190 ms) without 0x186 stays active; 20th frame (200 ms) clears it
+    for _ in range(19):
+      t += 10_000_000
+      CI.update([(t, [])])
+      self.assertTrue(CI.CS.stock_aeb_torque_cut)
+    t += 10_000_000
+    CI.update([(t, [])])
+    self.assertFalse(CI.CS.stock_aeb_torque_cut)
+    # recovers immediately on fresh 0x186
+    t += 10_000_000
+    CI.update([(t, [packer.make_can_msg("ACCDATA", can.camera, {"CmbbEngTqMn_B_Rq": 1})])])
+    self.assertTrue(CI.CS.stock_aeb_torque_cut)
+    _, sends = CI.apply(CC, structs.CarControlSP(), t)
+    self.assertTrue(any(addr == 0x186 for addr, _, _ in sends))
+
+
+class TestCarControllerLongFixes(unittest.TestCase):
+  """Falling brake onset starts from at most 0 m/s^2 and new_actuators.accel reports propulsion gas."""
+
+  def _setup(self, car=CAR.FORD_EXPLORER_MK6):
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[0][0x5A] = 8
+    CP = CarInterface.get_params(car, fingerprint, [], True, False, False)
+    CI = CarInterface(CP, structs.CarParamsSP())
+    packer = CANPacker(DBC[car][Bus.pt])
+    can = CanBus(CP)
+    CI.update([(0, [])])
+    return CI, packer, can
+
+  def _step(self, CI, packer, can, req_accel, v_ego=20.0, t=0):
+    frames = [packer.make_can_msg("BrakeSysFeatures", can.main, {"Veh_V_ActlBrk": v_ego * 3.6})]
+    CC = structs.CarControl(enabled=True, longActive=True, actuators={"accel": req_accel}).as_reader()
+    for i in range(2):
+      CI.update([(t + i * 10_000_000, frames)])
+      act, sends = CI.apply(CC, structs.CarControlSP(), t + i * 10_000_000)
+    return act, sends
+
+  def test_falling_brake_starts_from_zero_and_actuators_report_propulsion(self):
+    CI, packer, can = self._setup()
+    t = 20_000_000
+    for _ in range(5):
+      act, _ = self._step(CI, packer, can, 1.5, t=t)
+      t += 20_000_000
+    self.assertAlmostEqual(CI.CC.accel, 1.5, places=3)
+    self.assertAlmostEqual(act.accel, 1.5, places=3)
+
+    # first braking frame from +1.5 m/s^2 drops immediately to -0.07 m/s^2 (not +1.43)
+    act1, _ = self._step(CI, packer, can, -3.0, t=t)
+    self.assertAlmostEqual(CI.CC.accel, -0.07, delta=0.01)
+    self.assertAlmostEqual(act1.accel, -0.07, delta=0.01)
+
+    # coasting at -0.1 m/s^2 (not braking, gas active >= MIN_GAS): actuators.accel reports gas
+    t += 20_000_000
+    act_coast, _ = self._step(CI, packer, can, -0.1, t=t)
+    self.assertAlmostEqual(act_coast.accel, -0.1, delta=0.01)
 
 
 if __name__ == '__main__':

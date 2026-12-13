@@ -406,3 +406,43 @@ class TestEspActive(unittest.TestCase):
         self.assertEqual(len(dat_abs), 16 if car == CAR.FORD_F_150_MK14_5 else 8)
         self.assertEqual(dat_abs[5], 0x20)
         self.assertEqual(dat_stab[2], 0x80)
+
+
+class TestBrakeLightsAndAccDeny(unittest.TestCase):
+  """Brake lights under openpilot longitudinal read ABS AccBrkActv_B_Actl (not blocked camera 0x186), and
+  DesiredTorqBrk.AccBrkDeny_B_Actl faults ACC on every openpilot-longitudinal Ford."""
+
+  def _step(self, car, op_long: bool, bcm_stop=0, abs_actv=0, abs_deny=0, cam_decel=0, cam_prchg=0, cam_deny=0):
+    CP = _car_params(car, (0x5A,))
+    CP.openpilotLongitudinalControl = op_long
+    CS = CarState(CP, structs.CarParamsSP())
+    parsers = CS.get_can_parsers(CP, structs.CarParamsSP())
+    packer = CANPacker(DBC[car][Bus.pt])
+    pt, cam = parsers[Bus.pt].bus, parsers[Bus.cam].bus
+    CS.update(parsers)
+    msgs = [
+      packer.make_can_msg("BCM_Lamp_Stat_FD1", pt, {"StopLghtOn_B_Stat": bcm_stop}),
+      packer.make_can_msg("DesiredTorqBrk", pt, {"AccBrkActv_B_Actl": abs_actv, "AccBrkDeny_B_Actl": abs_deny}),
+      packer.make_can_msg("ACCDATA", cam, {"AccBrkDecel_B_Rq": cam_decel, "AccBrkPrchg_B_Rq": cam_prchg, "CmbbDeny_B_Actl": cam_deny}),
+    ]
+    for p in parsers.values():
+      p.update([(20_000_000, msgs)])
+    ret, _ = CS.update(parsers)
+    return ret, bool(CS.bp.car_state_bp["brakeLightStatus"]["brakeLightsOn"])
+
+  def test_brake_lights_and_acc_deny(self):
+    for car in (CAR.FORD_F_150_MK14, CAR.FORD_EXPLORER_MK6, CAR.FORD_ESCAPE_MK4):
+      with self.subTest(car=str(car)):
+        # openpilot longitudinal: brake lights follow ABS + BCM, ignoring blocked camera ACCDATA
+        self.assertFalse(self._step(car, True, cam_decel=1, cam_prchg=1)[1])
+        self.assertTrue(self._step(car, True, abs_actv=1)[1])
+        self.assertTrue(self._step(car, True, bcm_stop=1)[1])
+        # fleet-wide AccBrkDeny_B_Actl faults ACC under openpilot longitudinal
+        self.assertFalse(self._step(car, True, abs_deny=0)[0].accFaulted)
+        self.assertTrue(self._step(car, True, abs_deny=1)[0].accFaulted)
+        # stock ACC: brake lights and ACC fault follow camera ACCDATA
+        self.assertTrue(self._step(car, False, cam_decel=1)[1])
+        self.assertTrue(self._step(car, False, cam_prchg=1)[1])
+        self.assertFalse(self._step(car, False, abs_actv=1)[1])
+        self.assertFalse(self._step(car, False, abs_deny=1, cam_deny=0)[0].accFaulted)
+        self.assertTrue(self._step(car, False, cam_deny=1)[0].accFaulted)
