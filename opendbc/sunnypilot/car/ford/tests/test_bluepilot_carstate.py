@@ -337,3 +337,40 @@ class TestParkAid(unittest.TestCase):
     self.assertFalse(aid["dataAvailable"])
     self.assertEqual((aid["rearZones"], aid["rearStatus"]), ([0] * 4, 0))
     self.assertTrue(self.update(self.rear)["dataAvailable"])
+
+
+class TestHotBrakeFault(unittest.TestCase):
+  """The brake module withdraws ACC braking at hot discs (DesiredTorqBrk AccBrkDis_B_Actl) without telling the PCM: under
+  openpilot longitudinal with cruise on, that is an ACC fault. Its earlier warning (AccBrkWarm_B_Actl) is not."""
+  CARS = (CAR.FORD_F_150_MK14, CAR.FORD_EXPLORER_MK6, CAR.FORD_MAVERICK_MK1)
+
+  def _faulted(self, car, alpha_long: bool, cc_stat: int, brk_dis: int, brk_warm: int = 0) -> bool:
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[0][0x5A] = 8  # Gear_Shift_by_Wire_FD1: an automatic
+    CP = CarInterface.get_params(car, fingerprint, [], alpha_long, False, False)
+    CI = CarInterface(CP, structs.CarParamsSP())
+    packer = CANPacker(DBC[car][Bus.pt])
+    pt = CI.can_parsers[Bus.pt].bus
+    ret = None
+    for t in range(1, 4):  # the parser learns a message read for the first time on the next frame
+      msgs = [packer.make_can_msg("EngBrakeData", pt, {"CcStat_D_Actl": cc_stat}),
+              packer.make_can_msg("DesiredTorqBrk", pt, {"AccBrkDis_B_Actl": brk_dis, "AccBrkWarm_B_Actl": brk_warm})]
+      ret, _ = CI.update([(t * 10_000_000, msgs)])
+    return ret.accFaulted
+
+  def test_withdrawal_is_a_fault_with_openpilot_long_and_cruise_on(self):
+    for car in self.CARS:
+      with self.subTest(car=str(car)):
+        self.assertTrue(self._faulted(car, True, 5, 1))
+        self.assertFalse(self._faulted(car, True, 5, 0))
+
+  def test_cruise_off_or_stock_acc_unchanged(self):
+    for car in self.CARS:
+      with self.subTest(car=str(car)):
+        self.assertFalse(self._faulted(car, True, 3, 1))  # cruise available, not engaged: the start-up "not enabled"
+        self.assertFalse(self._faulted(car, False, 5, 1))  # the car's own ACC: the camera handles it
+
+  def test_warning_is_not_a_fault(self):
+    for car in self.CARS:
+      with self.subTest(car=str(car)):
+        self.assertFalse(self._faulted(car, True, 5, 0, brk_warm=1))

@@ -142,6 +142,14 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.accFaulted = cp.vl["EngBrakeData"]["CcStat_D_Actl"] in (1, 2)
     if not self.CP.openpilotLongitudinalControl:
       ret.accFaulted = ret.accFaulted or cp_cam.vl["ACCDATA"]["CmbbDeny_B_Actl"] == 1
+    # BluePilot: the brake module has withdrawn ACC braking (hot discs) and the PCM is not told, so cruise stays on asking
+    # for braking it no longer gets. The module's disc model sets AccBrkDis_B_Actl (DesiredTorqBrk, 0x213) at 450 degC,
+    # ramps its ACC brake torque to 0 over about 1.4 s, and holds the bit until the disc has cooled to 250 degC. Only with
+    # cruise on: the module also reads "not enabled" for its first 1-10 s after ignition, with cruise off. Its warning
+    # (AccBrkWarm_B_Actl, 50-100 degC earlier) is not a fault: it still brakes as cold then
+    if self.CP.openpilotLongitudinalControl and ret.cruiseState.enabled:
+      ret.accFaulted = ret.accFaulted or cp.vl["DesiredTorqBrk"]["AccBrkDis_B_Actl"] == 1
+    # End BluePilot
     self.bp_mads_main_off.update_carstate(ret, cp)  # BluePilot (bp-full): TRON main in MADS hides the truck's engage
 
     # gear
