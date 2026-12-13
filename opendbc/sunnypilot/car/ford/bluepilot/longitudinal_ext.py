@@ -207,7 +207,10 @@ class LongitudinalExt:
           if lead_time_sec < 1.5:
             min_gas = max_gas = 0.0
         elif v_rel <= 0.1:  # pacing: capped gas
-          min_gas, max_gas = 0.0, 0.2 + accel_due_to_pitch
+          # 0.2 m/s^2 plus the slope, held at the floor of 0: on a downhill steeper than about 2 % 0.2 + slope goes
+          # below 0, and the clip below would then send that negative cap as the gas request
+          min_gas = 0.0
+          max_gas = max(min_gas, 0.2 + accel_due_to_pitch)
       else:
         # BP7 behavior, kept for the port: with no lead, accel is held at 0 (no braking) while BP
         # longitudinal applies (#16 follow-up)
