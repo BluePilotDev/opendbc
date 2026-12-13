@@ -337,3 +337,33 @@ class TestParkAid(unittest.TestCase):
     self.assertFalse(aid["dataAvailable"])
     self.assertEqual((aid["rearZones"], aid["rearStatus"]), ([0] * 4, 0))
     self.assertTrue(self.update(self.rear)["dataAvailable"])
+
+
+class TestIllumination(unittest.TestCase):
+  """BodyInfo_3_FD1's interior lighting level, which the comma's screen follows at night."""
+  def _state(self, car):
+    CP, state = _car_state(car, (0x5A,))
+    parsers = state.get_can_parsers(CP, structs.CarParamsSP())
+    return state, parsers, CANPacker(DBC[car][Bus.pt])
+
+  def _update(self, state, parsers, frames, now):
+    for parser in parsers.values():
+      parser.update([(now, frames)])
+    state.update(parsers)
+    return state.bp.car_state_bp["illumination"]
+
+  def test_unavailable_before_the_message_arrives(self):
+    state, parsers, _ = self._state(CAR.FORD_F_150_MK14)
+    lit = self._update(state, parsers, [], 10_000_000)
+    self.assertEqual(lit, dict(dataAvailable=False, dimmingLevel=0, dayNight=0, ambientLight=0))
+
+  def test_night_and_day_levels(self):
+    for car in (CAR.FORD_ESCAPE_MK4, CAR.FORD_F_150_MK14):  # CAN and CAN FD
+      for level, day_night, litval in ((4, 2, 0), (18, 1, 5)):  # Night_4 / Day_6, as logged on a 2025 F-150
+        with self.subTest(car=car, level=level):
+          state, parsers, packer = self._state(car)
+          frame = packer.make_can_msg("BodyInfo_3_FD1", parsers[Bus.pt].bus,
+                                      {"Dimming_Lvl": level, "Day_Night_Status": day_night, "Litval": litval})
+          for now in (10_000_000, 20_000_000):  # the parser learns a signal read for the first time on the next frame
+            lit = self._update(state, parsers, [frame], now)
+          self.assertEqual(lit, dict(dataAvailable=True, dimmingLevel=level, dayNight=day_night, ambientLight=litval))
