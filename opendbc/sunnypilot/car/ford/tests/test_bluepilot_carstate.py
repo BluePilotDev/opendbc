@@ -337,3 +337,37 @@ class TestParkAid(unittest.TestCase):
     self.assertFalse(aid["dataAvailable"])
     self.assertEqual((aid["rearZones"], aid["rearStatus"]), ([0] * 4, 0))
     self.assertTrue(self.update(self.rear)["dataAvailable"])
+
+
+class TestCrossTraffic(unittest.TestCase):
+  def test_factory_alert_is_directional_and_fresh(self):
+    car = CAR.FORD_F_150_MK14_5
+    CP, state = _car_state(car)
+    parsers = state.get_can_parsers(CP, structs.CarParamsSP())
+    camera = parsers[Bus.cam].bus
+    packer = CANPacker(DBC[car][Bus.pt])
+
+    def alert(side, **signals):
+      direction = {"L": "Left", "R": "Right"}[side]
+      values = {f"Cta{direction}_D_Stat": 2, f"CtaAlrt{direction}_D_Stat": 1, **signals}
+      return packer.make_can_msg(f"Side_Detect_{side}_Stat", camera, values)
+
+    now = 0
+
+    def update(*frames):
+      nonlocal now
+      now += 10_000_000
+      for parser in parsers.values():
+        parser.update([(now, list(frames))])
+      state.update(parsers)
+      return state.bp.car_state_bp["crossTraffic"]
+
+    clear = {"leftAlert": False, "rightAlert": False}
+    self.assertEqual(update(), clear)
+    self.assertEqual(update(alert("R")), {**clear, "rightAlert": True})
+    self.assertEqual(update(alert("L"), alert("R", CtaAlrtRight_D_Stat=0)), {**clear, "leftAlert": True})
+    self.assertEqual(update(alert("L", CtaSnsLeft_D_Stat=1)), clear)
+    self.assertEqual(update(alert("R")), {**clear, "rightAlert": True})
+    for _ in range(100):
+      result = update()
+    self.assertEqual(result, clear)
