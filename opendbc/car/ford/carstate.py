@@ -44,6 +44,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
 
     self.distance_button = 0
     self.lc_button = 0
+    # BluePilot (bp-full): cruise display units for SetSpeedStepExt
+    self.cruise_speed_metric = False
+    # End BluePilot
     self.pscm_status = None  # BluePilot: set on cars whose steering module reports its status (CAN FD)
     # BluePilot: the module's limit status where it is sent on 0x417 rather than 0x3CC (the 2020-24 Explorer's programs,
     # bluepilot_lateral core/strategy.py limit_status_on_0x417); None until its first frame and on every other car
@@ -134,6 +137,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
 
     # cruise state
     is_metric = cp.vl["INSTRUMENT_PANEL"]["METRIC_UNITS"] == 1 if not self.CP.flags & FordFlags.CANFD else self.bp.canfd_is_metric(cp_cam)  # BluePilot
+    # BluePilot (bp-full): display units for SetSpeedStepExt
+    self.cruise_speed_metric = is_metric
+    # End BluePilot
     ret.cruiseState.speed = cp.vl["EngBrakeData"]["Veh_V_DsplyCcSet"] * (CV.KPH_TO_MS if is_metric else CV.MPH_TO_MS)
     ret.cruiseState.enabled = cp.vl["EngBrakeData"]["CcStat_D_Actl"] in (4, 5)
     ret.cruiseState.available = cp.vl["EngBrakeData"]["CcStat_D_Actl"] in (3, 4, 5)
