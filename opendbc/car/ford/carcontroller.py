@@ -193,7 +193,8 @@ class CarController(CarControllerBase):
       accel, gas, brake_actuate, precharge_actuate = self.bp_long.update(CC, CC_SP, CS, accel, gas, accel_due_to_pitch, stopping)
       can_sends.append(fordcan_ext.create_acc_msg(self.packer, self.CAN, CC.longActive, gas, accel, stopping,
                                                   brake_actuate, precharge_actuate, v_ego_kph=V_CRUISE_MAX,
-                                                  accel_pred=self.bp_long.accel_pred))
+                                                  accel_pred=self.bp_long.accel_pred,
+                                                  aeb_torque_cut=CS.stock_aeb_torque_cut))  # BluePilot: the camera's AEB torque cut
 
       self.accel = accel
       self.gas = gas
