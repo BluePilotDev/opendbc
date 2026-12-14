@@ -9,6 +9,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.values import DBC, RADAR
 from opendbc.car.interfaces import RadarInterfaceBase
+from opendbc.sunnypilot.car.ford.bluepilot.radar_ext import STEER_ASSIST_DATA_ADDR, SteerAssistRadar, create_steer_assist_data_parser
 
 DELPHI_ESR_RADAR_MSGS = list(range(0x500, 0x540))
 
@@ -19,6 +20,7 @@ DELPHI_MRR_RADAR_MSG_COUNT = 64
 DELPHI_MRR_RADAR_RANGE_COVERAGE = {0: 42, 1: 164, 2: 45, 3: 175}  # scan index to detection range (m)
 DELPHI_MRR_MIN_LONG_RANGE_DIST = 30  # meters
 DELPHI_MRR_CLUSTER_THRESHOLD = 5  # meters, lateral distance and relative velocity are weighted
+DELPHI_MRR_RADAR_UNAVAILABLE_HOLD_FRAMES = 33  # BluePilot: ~1 s of radar frames, see _update_delphi_mrr
 
 
 @dataclass
@@ -100,6 +102,7 @@ class RadarInterface(RadarInterfaceBase):
     self.scan_index_invalid_cnt = 0
     self.radar_unavailable_cnt = 0
     self.prev_headerScanIndex = 0
+    self.radar_unavailable_hold_frames = 0  # BluePilot
     if CP.radarUnavailable:
       self.rcp = None
     elif self.radar == RADAR.DELPHI_ESR:
@@ -109,6 +112,10 @@ class RadarInterface(RadarInterfaceBase):
     elif self.radar == RADAR.DELPHI_MRR:
       self.rcp = _create_delphi_mrr_radar_can_parser(CP)
       self.trigger_msg = DELPHI_MRR_RADAR_HEADER_ADDR
+    elif self.radar == RADAR.STEER_ASSIST_DATA:  # BluePilot
+      self.rcp = create_steer_assist_data_parser(CP)
+      self.trigger_msg = STEER_ASSIST_DATA_ADDR
+      self.steer_assist = SteerAssistRadar()
     else:
       raise ValueError(f"Unsupported radar: {self.radar}")
 
@@ -122,6 +129,8 @@ class RadarInterface(RadarInterfaceBase):
     elif self.radar == RADAR.DELPHI_MRR:
       if not self._update_delphi_mrr(rcp, ret):
         return None
+    elif self.radar == RADAR.STEER_ASSIST_DATA:  # BluePilot
+      self.steer_assist.update(rcp.vl["Steer_Assist_Data"], self.pts)
 
     ret.points = list(self.pts.values())
     return ret
@@ -163,6 +172,18 @@ class RadarInterface(RadarInterfaceBase):
     self.prev_headerScanIndex = headerScanIndex
 
     if self.radar_unavailable_cnt >= 5:
+      self.pts.clear()
+      self.points.clear()
+      self.clusters.clear()
+      ret.errors.radarUnavailableTemporary = True
+      self.radar_unavailable_hold_frames = DELPHI_MRR_RADAR_UNAVAILABLE_HOLD_FRAMES  # BluePilot: re-armed while frozen
+      return True
+
+    # BluePilot: the scan index un-freezes before the radar has valid detections again (0.6-0.9 s on
+    # Reverse -> Drive, Explorer MK6). Keep the radar unavailable a little longer so commIssue doesn't
+    # fire in that gap. BluePilotDev/bluepilot#188
+    if self.radar_unavailable_hold_frames > 0:
+      self.radar_unavailable_hold_frames -= 1
       self.pts.clear()
       self.points.clear()
       self.clusters.clear()

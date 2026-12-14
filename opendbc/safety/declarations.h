@@ -364,6 +364,10 @@ typedef struct {
   bool heartbeat_engaged_mads;                 // MADS enabled, passed in heartbeat USB command
   uint32_t heartbeat_engaged_mads_mismatches;  // count of mismatches between heartbeat_engaged_mads and controls_allowed_lateral
 
+  // BluePilot: the camera's Lane_Assist_Data1 hold, see modes/ford.h ford_fwd_hook
+  bool ford_lc_held;             // openpilot asked to steer, or the module reported 2 or 3, since its last idle report
+  uint8_t ford_lka_hold_frames;  // camera frames still held after openpilot's own frame or an active request
+
   // BluePilot: the BluePilot lateral library's state, in both copies (bluepilot_lateral/safety/ford_state.h)
   FordBpSafetyState bp;
 } SafetyState;
@@ -434,6 +438,9 @@ typedef struct {
 
   bool tesla_fsd_14;
   uint8_t tesla_mads_screen_button_fingers;  // touch points for a MADS button press, 0 = disabled
+
+  // BluePilot: the module's lane-centering status is read on this car (modes/ford.h ford_fwd_hook)
+  bool ford_lka_fwd_available;
 } SafetySetup;
 
 typedef struct {

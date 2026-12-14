@@ -535,6 +535,32 @@
     ],
     "package": "Co-Pilot360 Assist+"
   },
+  "Ford Bronco Sport 2025-26": {
+    "platform": "FORD_BRONCO_SPORT_MK1_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Bronco Sport",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist+"
+  },
+  "Ford Edge 2019-24": {
+    "platform": "FORD_EDGE_MK2",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Edge",
+    "year": [
+      "2019",
+      "2020",
+      "2021",
+      "2022",
+      "2023",
+      "2024"
+    ],
+    "package": "Co-Pilot360 Assist+"
+  },
   "Ford Escape 2020-22": {
     "platform": "FORD_ESCAPE_MK4",
     "make": "Ford",
@@ -616,6 +642,17 @@
     ],
     "package": "Co-Pilot360 Assist 2.0"
   },
+  "Ford Expedition 2025-26": {
+    "platform": "FORD_EXPEDITION_MK5_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Expedition",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist 2.0"
+  },
   "Ford Explorer 2020-24": {
     "platform": "FORD_EXPLORER_MK6",
     "make": "Ford",
@@ -629,6 +666,17 @@
       "2024"
     ],
     "package": "Co-Pilot360 Assist+"
+  },
+  "Ford Explorer 2025-26": {
+    "platform": "FORD_EXPLORER_MK6_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Explorer",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist 2.0"
   },
   "Ford Explorer Hybrid 2020-24": {
     "platform": "FORD_EXPLORER_MK6",
@@ -656,6 +704,18 @@
     ],
     "package": "Co-Pilot360 Assist 2.0"
   },
+  "Ford F-150 2024-26": {
+    "platform": "FORD_F_150_MK14_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "F-150",
+    "year": [
+      "2024",
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist 2.0"
+  },
   "Ford F-150 Hybrid 2021-23": {
     "platform": "FORD_F_150_MK14",
     "make": "Ford",
@@ -668,14 +728,29 @@
     ],
     "package": "Co-Pilot360 Assist 2.0"
   },
-  "Ford F-150 Lightning 2022-23": {
+  "Ford F-150 Lightning 2022-25": {
     "platform": "FORD_F_150_LIGHTNING_MK1",
     "make": "Ford",
     "brand": "ford",
     "model": "F-150 Lightning",
     "year": [
       "2022",
-      "2023"
+      "2023",
+      "2024",
+      "2025"
+    ],
+    "package": "Co-Pilot360 Assist 2.0"
+  },
+  "Ford F-Series Super Duty 2023-26": {
+    "platform": "FORD_F_SUPER_DUTY_MK5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "F-Series Super Duty",
+    "year": [
+      "2023",
+      "2024",
+      "2025",
+      "2026"
     ],
     "package": "Co-Pilot360 Assist 2.0"
   },
@@ -787,6 +862,17 @@
     ],
     "package": "Co-Pilot360 Assist"
   },
+  "Ford Maverick 2025-26": {
+    "platform": "FORD_MAVERICK_MK1_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Maverick",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist"
+  },
   "Ford Maverick Hybrid 2022": {
     "platform": "FORD_MAVERICK_MK1",
     "make": "Ford",
@@ -808,6 +894,47 @@
     ],
     "package": "Co-Pilot360 Assist"
   },
+  "Ford Maverick Hybrid 2025-26": {
+    "platform": "FORD_MAVERICK_MK1_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Maverick Hybrid",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist"
+  },
+  "Ford Mondeo 2014-22": {
+    "platform": "FORD_MONDEO_MK5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Mondeo",
+    "year": [
+      "2014",
+      "2015",
+      "2016",
+      "2017",
+      "2018",
+      "2019",
+      "2020",
+      "2021",
+      "2022"
+    ],
+    "package": "Adaptive Cruise Control with Lane Centering"
+  },
+  "Ford Mustang 2024-26": {
+    "platform": "FORD_MUSTANG_MK7",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Mustang",
+    "year": [
+      "2024",
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist 2.0"
+  },
   "Ford Mustang Mach-E 2021-24": {
     "platform": "FORD_MUSTANG_MACH_E_MK1",
     "make": "Ford",
@@ -821,6 +948,17 @@
     ],
     "package": "All"
   },
+  "Ford Mustang Mach-E 2025-26": {
+    "platform": "FORD_MUSTANG_MACH_E_MK1_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Mustang Mach-E",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "All"
+  },
   "Ford Ranger 2024": {
     "platform": "FORD_RANGER_MK2",
     "make": "Ford",
@@ -830,6 +968,17 @@
       "2024"
     ],
     "package": "Adaptive Cruise Control with Lane Centering"
+  },
+  "Ford Transit 2025-26": {
+    "platform": "FORD_TRANSIT_MK4_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Transit",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist 2.0"
   },
   "Genesis G70 2018": {
     "platform": "GENESIS_G70",
@@ -2956,6 +3105,17 @@
     ],
     "package": "Co-Pilot360 Plus"
   },
+  "Lincoln Aviator 2025-26": {
+    "platform": "FORD_EXPLORER_MK6_5",
+    "make": "Lincoln",
+    "brand": "ford",
+    "model": "Aviator",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Plus"
+  },
   "Lincoln Aviator Plug-in Hybrid 2020-24": {
     "platform": "FORD_EXPLORER_MK6",
     "make": "Lincoln",
@@ -2967,6 +3127,17 @@
       "2022",
       "2023",
       "2024"
+    ],
+    "package": "Co-Pilot360 Plus"
+  },
+  "Lincoln Navigator 2025-26": {
+    "platform": "FORD_EXPEDITION_MK5_5",
+    "make": "Lincoln",
+    "brand": "ford",
+    "model": "Navigator",
+    "year": [
+      "2025",
+      "2026"
     ],
     "package": "Co-Pilot360 Plus"
   },

@@ -5,8 +5,15 @@ from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, apply_hystere
 from opendbc.car.ford import fordcan
 from opendbc.car.ford.values import CarControllerParams, FordFlags, CAR
 from opendbc.car.interfaces import CarControllerBase, V_CRUISE_MAX
+from opendbc.safety import ALTERNATIVE_EXPERIENCE  # BluePilot
 from opendbc.bluepilot_lateral.hosts.sunnypilot.lateral import BluePilotLateral  # BluePilot
 from opendbc.bluepilot_lateral.can.fordcan_ext import with_angle_mode_bits  # BluePilot
+from opendbc.sunnypilot.car.ford.bluepilot import fordcan_ext  # BluePilot (bp-full)
+from opendbc.sunnypilot.car.ford.bluepilot.longitudinal_ext import LongitudinalExt  # BluePilot (bp-full)
+from opendbc.sunnypilot.car.ford.bluepilot.icbm import IcbmExt  # BluePilot (bp-full)
+from opendbc.sunnypilot.car.ford.bluepilot.hud_ext import HudExt  # BluePilot (bp-full)
+from opendbc.sunnypilot.car.ford.bluepilot.lka_ext import LkaExt  # BluePilot (bp-full)
+from opendbc.sunnypilot.car.ford.bluepilot import turn_request  # BluePilot (bp-full)
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
@@ -40,6 +47,10 @@ class CarController(CarControllerBase):
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.CAN = fordcan.CanBus(CP)
     self.bp = BluePilotLateral(CP, CP_SP, self.packer, self.CAN)  # BluePilot
+    self.bp_long = LongitudinalExt()  # BluePilot (bp-full)
+    self.bp_icbm = IcbmExt()  # BluePilot (bp-full)
+    self.bp_hud = HudExt(CP)  # BluePilot (bp-full)
+    self.bp_lka = LkaExt(CP)  # BluePilot (bp-full): Ford's own lane keeping while openpilot isn't steering
 
     self.apply_curvature_last = 0
     self.anti_overshoot_curvature_last = 0
@@ -72,8 +83,27 @@ class CarController(CarControllerBase):
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.main, CS.buttons_stock_values, resume=True))
     # if stock lane centering isn't off, send a button press to toggle it off
     # the stock system checks for steering pressed, and eventually disengages cruise control
-    elif CS.acc_tja_status_stock_values["Tja_D_Stat"] != 0 and (self.frame % CarControllerParams.ACC_UI_STEP) == 0:
+    # BluePilot: held like a real press (a single frame took the camera 26 s or more), only while engaged and not on openpilot longitudinal
+    elif ((CC.enabled or CC.latActive) and not self.CP.openpilotLongitudinalControl and CS.acc_tja_status_stock_values["Tja_D_Stat"] != 0
+          and (self.frame % CarControllerParams.TJA_PRESS_STEP) < CarControllerParams.TJA_PRESS_FRAMES):
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, tja_toggle=True))
+    can_sends.extend(self.bp_icbm.update(CC_SP, CS, self.packer, self.CAN, self.frame))  # BluePilot (bp-full): ICBM set-speed presses
+    can_sends.extend(CS.bp_mads_main_off.update_controller(CC, CC_SP, CS, self.packer, self.CAN, self.frame))  # BluePilot (bp-full): TRON main ends MADS
+
+    # send lka msg at 33Hz
+    # BluePilot (bp-full): upstream's where the status isn't read; elsewhere openpilot's own from the frame it starts
+    # sending one, ahead of that frame's steering message (lka_ext.py)
+    lka_sends = self.bp_lka.update(CC, CS, self.packer, self.CAN, (self.frame % CarControllerParams.LKA_STEP) == 0)
+    # BluePilot (bp-full): on TRON, the turn request holds the blinker through openpilot's lane change (turn_request.py)
+    lka_turn_request = turn_request.turn_request(self.CP, CC, CC_SP)
+    lka_sends = [turn_request.with_turn_request(msg, lka_turn_request) for msg in lka_sends]
+    # BluePilot: BluePilot's own lateral (classic) tells the panda in that frame whether angle mode is engaged
+    # (bluepilot_lateral/can/LANE_ASSIST_DATA1.md). Byte 4 is shared with the turn request: angle mode is bit 0, the
+    # turn request bits 3-4, and each keeps the other's bits
+    lka_bits = self.bp.lka_bits() if bp_active else None
+    if lka_bits is not None:
+      lka_sends = [with_angle_mode_bits(msg, *lka_bits) for msg in lka_sends]
+    can_sends.extend(lka_sends)
 
     ### lateral control ###
     # send steer msg at 20Hz
@@ -81,9 +111,18 @@ class CarController(CarControllerBase):
       lat_sends, self.apply_curvature_last = self.bp.step_lateral(CC, CS, self.apply_curvature_last)
       can_sends.extend(lat_sends)
     elif (self.frame % CarControllerParams.STEER_STEP) == 0:
+      # BluePilot: with sunnypilot's MADS on, lateral-only or with openpilot engaged too, the stock path stops asking once
+      # the panda withdraws lateral control (a MADS exit there, such as safety_tick's on a lagging safety message), as
+      # the BluePilot path does: the refused frames until the host's own latActive ends are a gap the module times out
+      # on (LJ9C-GA, confirmed: 1 s, then 5 s to come back). With MADS off it is comma's controller, unchanged (lateral-only
+      # engagement is MADS's, so not CC.enabled means MADS). MADS on is the bit the panda was configured with
+      # (CarParams.alternativeExperience, card's snapshot of the setting), not the host's own later read of it
+      mads = bool(self.CP.alternativeExperience & ALTERNATIVE_EXPERIENCE.ENABLE_MADS)
+      follow_panda = mads or not CC.enabled
+      lat_active = CC.latActive and (not follow_panda or CC_SP.lateralInputs.pandaLateralAllowed)
       # Bronco and some other cars consistently overshoot curv requests
       # Apply some deadzone + smoothing convergence to avoid oscillations
-      if self.CP.carFingerprint in (CAR.FORD_BRONCO_SPORT_MK1, CAR.FORD_F_150_MK14):
+      if self.CP.carFingerprint in (CAR.FORD_BRONCO_SPORT_MK1, CAR.FORD_F_150_MK14, CAR.FORD_F_150_MK14_5):
         self.anti_overshoot_curvature_last = anti_overshoot(actuators.curvature, self.anti_overshoot_curvature_last, CS.out.vEgoRaw)
         apply_curvature = self.anti_overshoot_curvature_last
       else:
@@ -96,7 +135,7 @@ class CarController(CarControllerBase):
         apply_curvature = float(np.clip(apply_curvature, current_curvature - CarControllerParams.CURVATURE_ERROR,
                                         current_curvature + CarControllerParams.CURVATURE_ERROR))
       apply_curvature = CarControllerParams.CURVATURE_LIMITS.apply_limits(apply_curvature, self.apply_curvature_last, CS.out.vEgoRaw,
-                                                                          0., CC.latActive, CarControllerParams.STEER_STEP)
+                                                                          0., lat_active, CarControllerParams.STEER_STEP)
       self.apply_curvature_last = apply_curvature
 
       if self.CP.flags & FordFlags.CANFD:
@@ -106,19 +145,11 @@ class CarController(CarControllerBase):
         # steer actuation, the other three signals are necessary. Ford controls vehicles differently than most other makes.
         # A detailed explanation on ford control can be found here:
         # https://www.f150gen14.com/forum/threads/introducing-bluepilot-a-ford-specific-fork-for-comma3x-openpilot.24241/#post-457706
-        mode = 1 if CC.latActive else 0
+        mode = 1 if lat_active else 0
         counter = (self.frame // CarControllerParams.STEER_STEP) % 0x10
         can_sends.append(fordcan.create_lat_ctl2_msg(self.packer, self.CAN, mode, 0., 0., -self.apply_curvature_last, 0., counter))
       else:
-        can_sends.append(fordcan.create_lat_ctl_msg(self.packer, self.CAN, CC.latActive, 0., 0., -self.apply_curvature_last, 0.))
-
-    # send lka msg at 33Hz
-    if (self.frame % CarControllerParams.LKA_STEP) == 0:
-      lka_msg = fordcan.create_lka_msg(self.packer, self.CAN)
-      # BluePilot: BluePilot's own lateral tells the panda in this frame whether angle mode is engaged
-      # (bluepilot_lateral/can/LANE_ASSIST_DATA1.md)
-      lka_bits = self.bp.lka_bits() if bp_active else None
-      can_sends.append(with_angle_mode_bits(lka_msg, *lka_bits) if lka_bits is not None else lka_msg)
+        can_sends.append(fordcan.create_lat_ctl_msg(self.packer, self.CAN, lat_active, 0., 0., -self.apply_curvature_last, 0.))
 
     ### longitudinal control ###
     # send acc msg at 50Hz
@@ -156,32 +187,19 @@ class CarController(CarControllerBase):
 
       stopping = CC.actuators.longControlState == LongCtrlState.stopping
       # TODO: look into using the actuators packet to send the desired speed
-      can_sends.append(fordcan.create_acc_msg(self.packer, self.CAN, CC.longActive, gas, accel, stopping, self.brake_request, v_ego_kph=V_CRUISE_MAX))
+      # BluePilot (bp-full): BP longitudinal and its own brake/pre-charge requests replace brake_request above
+      accel, gas, brake_actuate, precharge_actuate = self.bp_long.update(CC, CC_SP, CS, accel, gas, accel_due_to_pitch)
+      can_sends.append(fordcan_ext.create_acc_msg(self.packer, self.CAN, CC.longActive, gas, accel, stopping,
+                                                  brake_actuate, precharge_actuate, v_ego_kph=V_CRUISE_MAX))
 
       self.accel = accel
       self.gas = gas
 
     ### ui ###
-    send_ui = (self.main_on_last != main_on) or (self.lkas_enabled_last != CC.latActive) or (self.steer_alert_last != steer_alert)
-    # send lkas ui msg at 1Hz or if ui state changes
-    if (self.frame % CarControllerParams.LKAS_UI_STEP) == 0 or send_ui:
-      can_sends.append(fordcan.create_lkas_ui_msg(self.packer, self.CAN, main_on, CC.latActive, steer_alert, hud_control, CS.lkas_status_stock_values))
-
-    # send acc ui msg at 5Hz or if ui state changes
-    if hud_control.leadDistanceBars != self.lead_distance_bars_last:
-      send_ui = True
-      self.distance_bar_frame = self.frame
-
-    if (self.frame % CarControllerParams.ACC_UI_STEP) == 0 or send_ui:
-      show_distance_bars = self.frame - self.distance_bar_frame < 400
-      can_sends.append(fordcan.create_acc_ui_msg(self.packer, self.CAN, self.CP, main_on, CC.latActive,
-                                                 fcw_alert, CS.out.cruiseState.standstill, show_distance_bars,
-                                                 hud_control, CS.acc_tja_status_stock_values))
-
-    self.main_on_last = main_on
-    self.lkas_enabled_last = CC.latActive
-    self.steer_alert_last = steer_alert
-    self.lead_distance_bars_last = hud_control.leadDistanceBars
+    # BluePilot (bp-full): BP7's cluster display replaces upstream's UI block (sunnypilot/car/ford/bluepilot/hud_ext.py)
+    # the camera's IPMA_Data and ACCDATA_3 are not replaced on TRON platforms
+    if not self.CP.flags & FordFlags.TRON:
+      can_sends.extend(self.bp_hud.update(CC, CC_SP, CS, main_on, steer_alert, fcw_alert, self.packer, self.CAN, self.frame))
 
     new_actuators = actuators.as_builder()
     new_actuators.curvature = self.apply_curvature_last
