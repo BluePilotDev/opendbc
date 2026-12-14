@@ -1,9 +1,14 @@
 """BluePilot (bp-full): Hardened Ford ICBM and openpilot-longitudinal PCM set-speed stepping.
 
-Both IcbmExt (stock ACC) and SetSpeedStepExt (openpilot longitudinal) share the same button wire protocol:
+Both IcbmExt (stock ACC) and SetSpeedStepExt (openpilot longitudinal) share the same button wire protocol and safety
+gate:
+- press_allowed(CC, CS) verifies on the exact frame being sent that openpilot and the PCM are engaged with no cancel,
+  resume, override, fresh gas/brake pedal press, or held driver cruise/limiter/gap button;
+- drop_held_set_buttons(can_sends) clears Set+/Set- from openpilot's own cancel/resume/TJA frames so a cancel sent
+  while the driver holds Set± is never rejected by panda safety;
 - 2 consecutive frames 10 ms apart per press (avoids single-frame collision loss against 100 ms wheel frames),
 - 230 ms (23-frame) coprime step period (avoids beating against 100 ms Steering_Data_FD1),
-- full suppression during any of the 15 PCM-read driver cruise buttons plus a 0.4 s (40-frame) cooldown.
+- full suppression during any of the 22 Steering_Data_FD1 cruise/limiter/gap buttons plus a 0.4 s (40-frame) cooldown.
 
 Called from CarController.update() in opendbc/car/ford/carcontroller.py.
 """
@@ -21,15 +26,20 @@ BUTTON_SIGNALS = {
 }
 ICBM_STEP = 23  # frames (0.23 s coprime period against 100 ms Steering_Data_FD1)
 BUTTON_BURST_FRAMES = 2  # consecutive 10 ms frames per press
+STEERING_DATA_FD1 = 0x083
+SET_BUTTONS_BYTE, SET_BUTTONS_MASK = 3, 0x18  # CcAslButtnSetIncPress (bit 27) and CcAslButtnSetDecPress (bit 28)
 
-# Every cruise press signal of Steering_Data_FD1 read by the PCM: while any is held, a synthetic frame
-# between wheel frames looks like a release and re-press of the driver's button.
-DRIVER_BUTTONS = (
-  "AslButtnOnOffCnclPress", "AslButtnOnOffPress", "CcAslButtnCnclPress", "CcAslButtnCnclResPress",
-  "CcAslButtnIndxDecPress", "CcAslButtnIndxIncPress", "CcAslButtnOnPress", "CcAslButtnResIncPress",
-  "CcAslButtnSetDecPress", "CcAslButtnSetIncPress", "CcAsllButtnResPress", "CcButtnOffPress",
-  "CcButtnOnOffCnclPress", "CcButtnOnOffPress", "CcButtnOnPress",
+# Every cruise, speed limiter and gap button on Steering_Data_FD1. Wheels differ in which they use (a combined
+# Cancel/Resume or two buttons, On/Off with or without Cancel), so all of them count as the driver's.
+DRIVER_BUTTON_SIGNALS = (
+  "AccButtnGapDecPress", "AccButtnGapIncPress", "AccButtnGapTogglePress",
+  "AslButtnOnOffCnclPress", "AslButtnOnOffPress",
+  "CcAslButtnCnclPress", "CcAslButtnCnclResPress", "CcAslButtnIndxDecPress", "CcAslButtnIndxIncPress",
+  "CcAslButtnOffCnclPress", "CcAslButtnOnOffCncl", "CcAslButtnOnPress", "CcAslButtnResDecPress", "CcAslButtnResIncPress",
+  "CcAslButtnSetDecPress", "CcAslButtnSetIncPress", "CcAslButtnSetPress", "CcAsllButtnResPress",
+  "CcButtnOffPress", "CcButtnOnOffCnclPress", "CcButtnOnOffPress", "CcButtnOnPress",
 )
+DRIVER_BUTTONS = DRIVER_BUTTON_SIGNALS
 DRIVER_HOLD_OFF = 40  # frames (0.4 s cooldown after the driver's last cruise button press)
 
 # Platforms where openpilot keeps its own cruise speed and SetSpeedStepExt steps the PCM's set speed to match
@@ -37,8 +47,40 @@ VLE_SET_SPEED_CARS = (CAR.FORD_EXPLORER_MK6, CAR.FORD_ESCAPE_MK4, CAR.FORD_BRONC
 SET_SPEED_STEP_CARS = (CAR.FORD_F_150_MK14, CAR.FORD_F_150_LIGHTNING_MK1, *VLE_SET_SPEED_CARS)
 
 
+def drop_held_set_buttons(can_sends: list[CanData]) -> list[CanData]:
+  """Clear Set+/Set- in openpilot's own cancel/resume/TJA frames.
+
+  Those frames copy whatever the driver is pressing. The driver's own frame is already on the bus, and the
+  panda rejects a frame carrying Set+/Set- while controls aren't allowed, which would block a cancel sent
+  while the driver holds one of them.
+  """
+  out = []
+  for msg in can_sends:
+    address, dat, bus = msg
+    if address == STEERING_DATA_FD1 and len(dat) > SET_BUTTONS_BYTE and dat[SET_BUTTONS_BYTE] & SET_BUTTONS_MASK:
+      dat = bytearray(dat)
+      dat[SET_BUTTONS_BYTE] &= ~SET_BUTTONS_MASK & 0xFF
+      msg = CanData(address, bytes(dat), bus)
+    out.append(msg)
+  return out
+
+
+def press_allowed(CC, CS) -> bool:
+  """The host's own rule for an ICBM press (sunnypilot's update_readiness), checked again on the frame being sent.
+
+  The request reaches the car controller a frame or more late, and CC is a cycle older than CS, so on its own the
+  request can be stale: across a disengage, with a pedal just pressed, or with a cruise button under the driver's
+  finger. The panda also rejects Set+/Set- while controls aren't allowed (ford.h)."""
+  cruise = CC.cruiseControl
+  if not (CC.enabled and CS.out.cruiseState.enabled) or cruise.cancel or cruise.resume or cruise.override:
+    return False
+  if CS.out.gasPressed or CS.out.brakePressed:
+    return False
+  return not any(CS.buttons_stock_values.get(signal) for signal in DRIVER_BUTTON_SIGNALS)
+
+
 class _CruiseButtonBurster:
-  """Shared 2-frame (10 ms) button-burst sender with 15-button driver guard and 0.4 s cooldown."""
+  """Shared 2-frame (10 ms) button-burst sender with 22-button driver guard and 0.4 s cooldown."""
 
   def __init__(self, hold_off: int = DRIVER_HOLD_OFF, burst_frames: int = BUTTON_BURST_FRAMES):
     self.hold_off = hold_off
@@ -53,7 +95,7 @@ class _CruiseButtonBurster:
     self.burst_signal = None
 
   def driver_blocked(self, stock_values: dict, frame: int) -> bool:
-    if any(stock_values.get(sig, 0) for sig in DRIVER_BUTTONS):
+    if any(stock_values.get(sig, 0) for sig in DRIVER_BUTTON_SIGNALS):
       self.driver_frame = frame
       self.cancel_burst()
       return True
@@ -89,8 +131,8 @@ class _CruiseButtonBurster:
 
 
 class IcbmExt:
-  """Stock ACC only: hardened 2-frame / 230 ms / 15-button-guarded Set+ and Set- presses."""
-  DRIVER_BUTTONS = DRIVER_BUTTONS
+  """Stock ACC only: hardened 2-frame / 230 ms / press_allowed + 22-button-guarded Set+ and Set- presses."""
+  DRIVER_BUTTONS = DRIVER_BUTTON_SIGNALS
   DRIVER_HOLD_OFF = DRIVER_HOLD_OFF
   STEP = ICBM_STEP
 
@@ -98,8 +140,11 @@ class IcbmExt:
     self.last_button_frame = -self.STEP
     self._burster = _CruiseButtonBurster(self.DRIVER_HOLD_OFF, BUTTON_BURST_FRAMES)
 
-  def update(self, CC_SP, CS, packer, CAN, frame: int) -> list[CanData]:
+  def update(self, CC, CC_SP, CS, packer, CAN, frame: int) -> list[CanData]:
     if self._burster.driver_blocked(CS.buttons_stock_values, frame):
+      return []
+    if not press_allowed(CC, CS):
+      self._burster.cancel_burst()
       return []
     if msgs := self._burster.continue_burst(CS.buttons_stock_values, packer, CAN, frame):
       return msgs
@@ -121,7 +166,7 @@ class SetSpeedStepExt:
   VLE_MIN_SET_SPEED = {False: 20, True: 33}  # Continental VLE: 20 mph / 33 km/h
   VLE_CARS = VLE_SET_SPEED_CARS
   ENABLED_CARS = SET_SPEED_STEP_CARS
-  DRIVER_BUTTONS = DRIVER_BUTTONS
+  DRIVER_BUTTONS = DRIVER_BUTTON_SIGNALS
   DRIVER_HOLD_OFF = DRIVER_HOLD_OFF
 
   def __init__(self, CP):
@@ -134,7 +179,7 @@ class SetSpeedStepExt:
       return []
     if self._burster.driver_blocked(CS.buttons_stock_values, frame):
       return []
-    if not (CC.enabled and CS.out.cruiseState.enabled) or CC.cruiseControl.cancel or CC.cruiseControl.resume:
+    if not press_allowed(CC, CS):
       self._burster.cancel_burst()
       return []
     if msgs := self._burster.continue_burst(CS.buttons_stock_values, packer, CAN, frame):
