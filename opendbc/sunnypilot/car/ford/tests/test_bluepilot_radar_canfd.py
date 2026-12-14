@@ -363,6 +363,60 @@ class TestTracker(unittest.TestCase):
     ids, *_ = scans(tracker, [(30.0, 0.0, 0.0, 0.0), (33.0, 1.5, 0.0, 0.0)], 8)
     self.assertEqual(list(ids), list(a))
 
+  def _lead(self):
+    """A tracker following a lead whose rear is at 31 m, with a second return 3.5 m deeper in the car."""
+    tracker = rc.ObjectTracker()
+    self.both = (np.array([31.0, 34.5]), np.array([-0.7, -0.7]), np.array([0.0, 0.0]))
+    self.deep = (np.array([34.5]), np.array([-0.7]), np.array([0.0]))
+    for _ in range(10):
+      ids, d, *_ = tracker.update(*self.both)
+    self.assertEqual(len(ids), 1)
+    self.assertAlmostEqual(d[0], 31.0, places=1)
+    return tracker, ids
+
+  def test_near_edge_holds_while_the_rear_drops_out(self):
+    """The rear's detection goes missing and only the deeper one is left: the lead stays where its rear was."""
+    tracker, first = self._lead()
+    for _ in range(rc.ObjectTracker.EDGE_HOLD):
+      ids, d, *_ = tracker.update(*self.deep)
+      self.assertEqual(list(ids), list(first))
+      self.assertAlmostEqual(d[0], 31.0, places=1)
+    ids, d, *_ = tracker.update(*self.both)  # the rear is back
+    self.assertAlmostEqual(d[0], 31.0, places=1)
+
+  def test_near_edge_follows_after_the_hold(self):
+    tracker, first = self._lead()
+    for _ in range(rc.ObjectTracker.EDGE_HOLD + 10):
+      ids, d, *_ = tracker.update(*self.deep)
+    self.assertEqual(list(ids), list(first))
+    self.assertAlmostEqual(d[0], 34.5, places=1)
+
+  def test_a_rear_that_comes_back_in_front_of_its_track_is_taken(self):
+    """The track has slid back to the deeper return (the rear was gone for longer than the hold). The rear comes back
+    3.5 m in front, outside the track's window: once it has shown for CONFIRM scans the lead reads the rear again,
+    under the same id. Before, the rear's new track was deleted every scan and the lead stayed 3.5 m long."""
+    tracker, first = self._lead()
+    for _ in range(rc.ObjectTracker.EDGE_HOLD + 10):
+      tracker.update(*self.deep)
+    for k in range(1, rc.ObjectTracker.CONFIRM + 2):
+      ids, d, *_ = tracker.update(*self.both)
+      if k < rc.ObjectTracker.CONFIRM:
+        self.assertAlmostEqual(d[0], 34.5, places=1)  # not on one or two detections
+    self.assertEqual(list(ids), list(first))
+    self.assertAlmostEqual(d[0], 31.0, places=1)
+
+  def test_a_stray_detection_in_front_does_not_move_the_lead(self):
+    tracker, first = self._lead()
+    for _ in range(rc.ObjectTracker.EDGE_HOLD + 10):
+      tracker.update(*self.deep)
+    stray = (np.array([31.0, 34.5]), np.array([-0.7, -0.7]), np.array([0.0, 0.0]))
+    for _ in range(3):  # fewer scans than a track needs to be confirmed
+      tracker.update(*stray)
+    for _ in range(10):
+      ids, d, *_ = tracker.update(*self.deep)
+      self.assertEqual(list(ids), list(first))
+      self.assertAlmostEqual(d[0], 34.5, places=1)
+
   def test_measure_matches_per_group(self):
     """The grouped nearest range, mean side and median speed against a plain per-group computation."""
     rng = np.random.default_rng(0)

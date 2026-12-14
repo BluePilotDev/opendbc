@@ -318,13 +318,19 @@ class ObjectTracker:
   #      track's near edge to GD_FAR m behind it (a car's detections spread back from its rear), GY m to either side
   #      and GV m/s in speed. Each detection goes to the track it fits best;
   #   3. update: a track's measurement is its detections' nearest range, mean side and median speed; first-order
-  #      filters (gains KD, KY, KV) pull the track toward it;
+  #      filters (gains KD, KY, KV) pull the track toward it. The near edge is the car's rear, and it is what the
+  #      following distance is kept to, so it is not given up easily: when the measurement lies more than EDGE_BACK m
+  #      behind the edge (the rear's detection dropped out and only the ones deeper in the car are left), the edge
+  #      stays on its prediction for up to EDGE_HOLD scans before it follows;
   #   4. new tracks: the detections no track took, nearest first; each seeds a track and takes the free ones inside its
   #      window (not chained on from them, so a guard rail doesn't become one long object);
   #   5. lifecycle: a new track is tentative until it has CONFIRM hits within its first CONFIRM_OF scans, and is
   #      dropped if it doesn't; a confirmed track coasts on its prediction for up to COAST scans without detections;
-  #   6. merge: two tracks closer than one car (MERGE_D m in distance, MERGE_Y m plus MERGE_Y_PER_M m per m of range
-  #      to the side, MERGE_V m/s in speed) become the older one;
+  #   6. merge: two confirmed tracks closer than one car (MERGE_D m in distance, MERGE_Y m plus MERGE_Y_PER_M m per m
+  #      of range to the side, MERGE_V m/s in speed) become the older one, at the nearer of their two edges: of two
+  #      readings of one car's distance the nearer is used. A tentative track is left to confirm first, so a rear
+  #      that comes back in front of its track (beyond GD_NEAR) is taken once it has shown for CONFIRM scans, and a
+  #      single stray detection is not;
   #   7. publish: confirmed tracks only.
   # The numbers were tuned on two logged 2021-23 F-150 drives.
   # ---------------------------------
@@ -333,6 +339,7 @@ class ObjectTracker:
   KD, KY, KV = 0.6, 0.25, 0.5                         # filter gains for distance, side and speed (0..1 per scan)
   CONFIRM, CONFIRM_OF, COAST = 5, 6, 6               # hits to confirm, within that many scans; scans to coast
   MERGE_D, MERGE_Y, MERGE_Y_PER_M, MERGE_V = 4.5, 2.0, 0.015, 1.5  # m, m, m per m of range, m/s: one car
+  EDGE_BACK, EDGE_HOLD = 1.5, 20                     # m behind the near edge; scans the edge holds there (1 s)
 
   def __init__(self):
     self.d = np.zeros(0)  # m, each track's near edge from the front of the car
@@ -342,6 +349,7 @@ class ObjectTracker:
     self.age = np.zeros(0, dtype=np.int64)  # scans since the track started
     self.hits = np.zeros(0, dtype=np.int64)  # scans it had detections
     self.miss = np.zeros(0, dtype=np.int64)  # scans in a row without detections
+    self.back = np.zeros(0, dtype=np.int64)  # scans in a row its detections were all EDGE_BACK m behind its near edge
     self.next_id = 0
 
   def _cost(self, dd, yy, vv, td, ty, tv) -> np.ndarray:
@@ -369,7 +377,11 @@ class ObjectTracker:
     # 3. update: each track with detections moves toward its measurement
     has = track_of >= 0
     seen, zd, zy, zv = _measure(track_of[has], d[has], y[has], v[has], m)
-    self.d = np.where(seen, self.d + self.KD * (np.where(seen, zd, 0.0) - self.d), self.d)  # toward the near edge
+    zd = np.where(seen, zd, self.d)
+    behind = seen & (zd - self.d > self.EDGE_BACK)  # only detections deeper in the car: its rear dropped out
+    self.back = np.where(behind, self.back + 1, 0)
+    hold = behind & (self.back <= self.EDGE_HOLD)  # ...the near edge stays on its prediction
+    self.d = np.where(seen & ~hold, self.d + self.KD * (zd - self.d), self.d)  # toward the near edge
     self.y = np.where(seen, self.y + self.KY * (zy - self.y), self.y)  # toward the detections' mean side
     self.v = np.where(seen, self.v + self.KV * (zv - self.v), self.v)  # toward their median speed
     self.hits += seen
@@ -393,22 +405,26 @@ class ObjectTracker:
       self.ids = np.concatenate((self.ids, self.next_id + np.arange(k, dtype=np.int64)))
       self.next_id += k
       self.age, self.hits = np.concatenate((self.age, ones)), np.concatenate((self.hits, ones))
-      self.miss = np.concatenate((self.miss, ones - 1))
+      self.miss, self.back = np.concatenate((self.miss, ones - 1)), np.concatenate((self.back, ones - 1))
     # 5. lifecycle: confirmed tracks coast COAST scans; tentative ones must keep hitting until confirmed
     confirmed = self.hits >= self.CONFIRM
     keep = np.where(confirmed, self.miss <= self.COAST, (self.age < self.CONFIRM_OF) | ((self.age == self.CONFIRM_OF) & (self.miss == 0)))
     keep &= confirmed | (self.age <= self.CONFIRM_OF)
-    # 6. merge: of two tracks closer than one car, the younger goes
+    # 6. merge: of two confirmed tracks closer than one car, the younger goes and the older takes the nearer edge
     order = np.where(keep)[0]
     order = order[np.argsort(self.ids[order])]  # oldest first
     dd, oy, ov = self.d[order], self.y[order], self.v[order]
     same = (np.abs(dd[:, None] - dd[None, :]) < self.MERGE_D) & (np.abs(ov[:, None] - ov[None, :]) < self.MERGE_V) & \
            (np.abs(oy[:, None] - oy[None, :]) < self.MERGE_Y + self.MERGE_Y_PER_M * dd[:, None])
-    same = np.triu(same, 1)  # [a, b]: b is younger than a and on the same car
+    conf = confirmed[order]
+    same = np.triu(same & conf[:, None] & conf[None, :], 1)  # [a, b]: b is younger than a and on the same car
     for a in np.where(same.any(axis=1))[0]:  # only the tracks with a duplicate (few)
       if keep[order[a]]:  # a track already merged away merges nothing
-        keep[order[same[a]]] = False
-    for name in ("d", "y", "v", "ids", "age", "hits", "miss"):
+        younger = order[same[a]]
+        if self.d[younger].min() < self.d[order[a]]:
+          self.d[order[a]], self.back[order[a]] = self.d[younger].min(), 0
+        keep[younger] = False
+    for name in ("d", "y", "v", "ids", "age", "hits", "miss", "back"):
       setattr(self, name, getattr(self, name)[keep])
     # 7. publish the confirmed tracks
     pub = self.hits >= self.CONFIRM
