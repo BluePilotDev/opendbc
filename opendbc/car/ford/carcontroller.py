@@ -47,7 +47,7 @@ class CarController(CarControllerBase):
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.CAN = fordcan.CanBus(CP)
     self.bp = BluePilotLateral(CP, CP_SP, self.packer, self.CAN)  # BluePilot
-    self.bp_long = LongitudinalExt()  # BluePilot (bp-full)
+    self.bp_long = LongitudinalExt(CP, CP_SP)  # BluePilot (bp-full)
     self.bp_icbm = IcbmExt()  # BluePilot (bp-full)
     self.bp_hud = HudExt(CP)  # BluePilot (bp-full)
     self.bp_lka = LkaExt(CP)  # BluePilot (bp-full): Ford's own lane keeping while openpilot isn't steering
@@ -171,7 +171,8 @@ class CarController(CarControllerBase):
       gas = float(np.clip(gas, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
 
       # Both gas and accel are in m/s^2, accel is used solely for braking
-      if not CC.longActive or gas < CarControllerParams.MIN_GAS:
+      # BluePilot: gas below MIN_GAS is regen, so LongitudinalExt decides (it turns it into INACTIVE_GAS when regen is off)
+      if not CC.longActive:
         gas = CarControllerParams.INACTIVE_GAS
 
       # PCM applies pitch compensation to gas/accel, but we need to compensate for the brake/pre-charge bits
@@ -188,9 +189,10 @@ class CarController(CarControllerBase):
       stopping = CC.actuators.longControlState == LongCtrlState.stopping
       # TODO: look into using the actuators packet to send the desired speed
       # BluePilot (bp-full): BP longitudinal and its own brake/pre-charge requests replace brake_request above
-      accel, gas, brake_actuate, precharge_actuate = self.bp_long.update(CC, CC_SP, CS, accel, gas, accel_due_to_pitch)
+      accel, gas, brake_actuate, precharge_actuate = self.bp_long.update(CC, CC_SP, CS, accel, gas, accel_due_to_pitch, stopping)
       can_sends.append(fordcan_ext.create_acc_msg(self.packer, self.CAN, CC.longActive, gas, accel, stopping,
-                                                  brake_actuate, precharge_actuate, v_ego_kph=V_CRUISE_MAX))
+                                                  brake_actuate, precharge_actuate, v_ego_kph=V_CRUISE_MAX,
+                                                  accel_pred=self.bp_long.accel_pred))
 
       self.accel = accel
       self.gas = gas
