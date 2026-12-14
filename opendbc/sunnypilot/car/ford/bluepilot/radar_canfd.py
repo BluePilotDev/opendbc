@@ -27,11 +27,21 @@ BluePilot: the CAN FD front radar's own detections as radar tracks (Ford Radar L
 #   - Creep gate: below 4 m/s radard takes any track 0.75-25 m ahead within 1 m of the path as the lead, even with no
 #     camera lead (its low-speed override). Such a track is published only when the camera's 0x3D7 object is within
 #     5 m of it, so the radar adds no creep-speed lead that today's 0x3D7 wouldn't give.
+#   - Reverse and a frozen scan: in Reverse (0x05A, or 0x176 before it has come), and while the scan index stands still
+#     for SCAN_FREEZE_COUNT scans and SCAN_UNAVAILABLE_HOLD scans after, no track is published and radard gets
+#     radarUnavailableTemporary, as the CAN radar does.
+#   - A radar that stops sending altogether is reported as canError, and a 0x3D7 older than 0.5 s is not used.
+#
+# Two layers: RadarFrontEnd (frames to each scan's unfolded detections in the car frame, with the guards above; no CAN
+# parser and no tracker) and CanFdRadar (the lead tracks for card). BluePilot's radard uses RadarFrontEnd too, for the
+# in-lane nudge's side tracks, so both read the radar one way.
 #
 # Called from opendbc/car/ford/radar_interface.py (the interface), interface.py _get_params_sp (the radar on bus 1) and
 # opendbc/sunnypilot/car/interfaces.py setup_interfaces (the setting).
 # ---------------------------------
 """
+from dataclasses import dataclass
+
 import numpy as np
 
 from opendbc.can import CANParser
@@ -53,7 +63,7 @@ FORD_SP_FLAG_CANFD_RADAR = 1 << 17         # the radar's tracks replace 0x3D7 (a
 # the camera's mounting-row orientation, the sign that turns the radar's azimuth into openpilot's side, where Ford's
 # As-Built records give the row (DE13 byte 7 picks a row of the camera's table). Every other CAN FD
 # platform (the TRON ones, the Expedition, the Bronco Sport, ...) learns it on the drive (SideCheck), as these are checked
-KNOWN_ORIENTATION = {
+KNOWN_ORIENTATION: dict[str, float] = {
   CAR.FORD_F_150_MK14: -1.0,             # 2021-23 F-150 (row 1): a positive raw azimuth is to the left; 3 routes agree
   CAR.FORD_F_150_LIGHTNING_MK1: -1.0,    # 2022 Lightning (row 14)
   CAR.FORD_MUSTANG_MACH_E_MK1: -1.0,     # 2021 Mach-E (row 2)
@@ -448,110 +458,266 @@ class SideCheck:
     return self.orientation
 
 
+@dataclass
+class Scan:
+  """One scan's detections after the unfold, in the car frame (those the unfold left out are not in it)."""
+  dt: float                      # s since the scan before it (from the scan index: longer after a dropped scan)
+  d: np.ndarray                  # m ahead of the front of the car
+  y: np.ndarray                  # m to the side, left is positive
+  rate: np.ndarray               # m/s, the unfolded range rate (closing is negative)
+  amplitude: np.ndarray | None   # dBsm, when the front end was asked for it
+
+
+class RadarFrontEnd:
+  """Radar-bus frames in, each scan's detections out: the part every user of this radar shares.
+
+  # ---- plain-English guide ----
+  # frame() takes every frame of the radar bus and says when one ended a scan (0x1A3). scan() then gives that scan's
+  # detections: decoded from the frames that came since the last scan, the range rate unfolded, the side turned into
+  # the car's left / right. It returns None, and the caller publishes no radar tracks, while
+  #   - the car is in Reverse, the scan index stands still, or for SCAN_UNAVAILABLE_HOLD scans after that (unavailable);
+  #   - the side isn't known: the platform isn't in KNOWN_ORIENTATION and this drive's check hasn't decided, or the
+  #     check disagreed with the records (side_failed, for the rest of the drive).
+  # It reads no CAN itself and imports nothing of openpilot: the caller passes the ego speed, the yaw rate and Reverse.
+  # Two callers: CanFdRadar below (the lead tracks, in card) and BluePilot's radard (the in-lane nudge's side tracks).
+  # ---------------------------------
+  """
+  def __init__(self, platform: str | None = None, amplitude: bool = False):
+    self.platform = platform
+    self.known = KNOWN_ORIENTATION.get(platform) if platform is not None else None  # the platform's orientation from Ford's records, if any
+    self.orientation = self.known  # the sign of the side in use; None: not known (yet), or the check disagreed
+    self.side = SideCheck()  # checks it on this drive
+    self.side_failed = False  # the check disagreed with the records: no side for the rest of the drive
+    dbc = DBCFile(RADAR.DELPHI_MRR_CANFD)
+    self.scan_index_sig = dbc.msgs[HEADER_INFO].sigs["CAN_SCAN_INDEX"]  # 0x1A0's scan counter
+    self.coverage_sig = dbc.msgs[HEADER_COVERAGE].sigs["CAN_DOPPLER_COVERAGE"]  # 0x1A3's span, m/s
+    self.decoder = SlotDecoder()
+    self.amplitude = amplitude  # also decode each detection's amplitude (the nudge's tools read it)
+    self.raw = [bytes(FRAME_BYTES)] * N_FRAMES  # the latest bytes of each detection frame
+    self.fresh = np.zeros(N_FRAMES, dtype=bool)  # which detection frames came since the last scan ended
+    self.header_info = bytes(8)  # the latest 0x1A0
+    self.coverage = bytes(8)  # the latest 0x1A3
+    self.history: list = []  # the two previous scans: (scan index, rr, az, rng, span)
+    self.prev_scan_index: int | None = None  # the previous scan's 16-bit CAN_SCAN_INDEX
+    self.scan_freeze_cnt = 0  # scans in a row with the same CAN_SCAN_INDEX
+    self.unavailable_hold = 0  # scans left of the hold after the index moved again
+    self.unavailable = False  # Reverse, a scan index standing still, or the hold after it
+
+  def frame(self, address: int, dat: bytes) -> bool:
+    """One frame of the radar bus. True when it ended a scan (0x1A3: its slot frames and 0x1A0 came first)."""
+    if DET_START <= address <= DET_END:  # a detection frame: keep its bytes
+      self.raw[address - DET_START] = dat
+      self.fresh[address - DET_START] = True
+    elif address == HEADER_INFO:  # 0x1A0: keep it for the scan index
+      self.header_info = dat
+    elif address == HEADER_COVERAGE:  # 0x1A3: the scan is complete
+      self.coverage = dat
+      return True
+    return False
+
+  def scan_detections(self, coverage: bytes):
+    """One scan's valid detections: (scan index, span m/s, each field's values for the slots used)."""
+    scan_index = self.scan_index_sig.get_raw_value(self.header_info)
+    span = self.coverage_sig.get_raw_value(coverage) * self.coverage_sig.factor + self.coverage_sig.offset
+    buf = b"".join(dat.ljust(FRAME_BYTES, b"\x00")[:FRAME_BYTES] for dat in self.raw)  # 0x135 padded to 64 bytes
+    fields = SCAN_FIELDS
+    if self.amplitude:
+      fields += ("CAN_DET_AMPLITUDE",)
+    if DROP_AZ_QUALITY_LOW:
+      fields += ("CAN_DET_AZ_QUALITY_LOW",)
+    f = self.decoder.decode(np.frombuffer(buf, dtype=np.uint8).reshape(N_FRAMES, FRAME_BYTES), fields)
+    # a slot of this scan (its frame came since the last scan ended), marked valid by the radar. Not the slots' own 2-bit
+    # scan index: the 2024+ F-150's radar leaves it 0 (seen on a logged drive), while the 2021-23
+    # F-150's and the Escape's count it with the header
+    use = self.decoder.slot_exists & (f["CAN_DET_VALID_LEVEL"] == 1) & np.repeat(self.fresh, SLOTS)
+    self.fresh[:] = False
+    if DROP_AZ_QUALITY_LOW:  # off (see above)
+      use &= f["CAN_DET_AZ_QUALITY_LOW"] == 0
+    return scan_index, span, {k: a[use] for k, a in f.items()}
+
+  def _check_reverse_or_frozen(self, scan_index: int, reverse: bool) -> bool:
+    """Reverse, or a CAN_SCAN_INDEX that stands still: no detections are used, so none becomes a lead or biases the
+    side check."""
+    if self.prev_scan_index is not None and scan_index == self.prev_scan_index:  # the scan counter did not move:
+      self.scan_freeze_cnt += 1
+    else:  # it moved (or this is the first scan):
+      self.scan_freeze_cnt = 0
+    self.prev_scan_index = scan_index
+
+    if self.scan_freeze_cnt >= SCAN_FREEZE_COUNT:  # standing still: the radar re-sends its last scan
+      self.unavailable_hold = SCAN_UNAVAILABLE_HOLD  # ...and is held unavailable for a while after it moves again
+      self.unavailable = True
+    elif reverse:  # in Reverse: no detections from the first scan on
+      self.unavailable = True
+    elif self.unavailable_hold > 0:  # the hold after the index moved again
+      self.unavailable_hold -= 1
+      self.unavailable = True
+    else:
+      self.unavailable = False
+    if self.unavailable:
+      self.history.clear()  # nothing from before is paired with what comes after
+    return self.unavailable
+
+  def check_side(self, rate, az, rng, v_ego: float, yaw: float | None) -> None:
+    """Feed the side check; act once it decides: the side is known from now on (a platform without a record), or it is
+    dropped for the drive (it disagrees with Ford's records)."""
+    if self.side.orientation is not None or self.side_failed:
+      return
+    found = self.side.update(rate, az, rng, v_ego, yaw)
+    if found is None:
+      return
+    carlog.info({"event": "ford_canfd_radar_side", "platform": str(self.platform), "known": self.known, "found": found,
+                 "slope_m": round(self.side.slope, 2), "detections": self.side.n})
+    if self.known is None:  # learned
+      self.orientation = found
+    elif found != self.known:  # the records say otherwise: something isn't what they say
+      carlog.error({"event": "ford_canfd_radar_side_mismatch", "platform": str(self.platform), "known": self.known, "found": found})
+      self.side_failed = True
+      self.orientation = None
+
+  def scan(self, v_ego: float, yaw: float | None, reverse: bool) -> Scan | None:
+    """The scan frame() just ended. v_ego m/s, yaw rad/s left-positive (None: not known), reverse: the car is in Reverse.
+    None while unavailable or while the side isn't known (see the guide above)."""
+    scan_index, span, f = self.scan_detections(self.coverage)
+    if self._check_reverse_or_frozen(scan_index, reverse):
+      return None
+    rr, az, rng = f["CAN_DET_RANGE_RATE"], f["CAN_DET_AZIMUTH"], f["CAN_DET_RANGE"]  # m/s (folded), rad, m
+
+    # the two previous scans, when they are the last ones (the scan index steps by one a scan)
+    prev = prev2 = None
+    dt, dt2 = DT_SCAN, 2 * DT_SCAN
+    if self.history:
+      d1 = (scan_index - self.history[-1][0]) & 0xFFFF  # scans since the last one kept
+      if 0 < d1 < 4:  # recent enough to pair with:
+        prev, dt = self.history[-1][1:], DT_SCAN * d1
+        if len(self.history) > 1:
+          d2 = (scan_index - self.history[-2][0]) & 0xFFFF
+          if d1 < d2 < 6:
+            prev2, dt2 = self.history[-2][1:], DT_SCAN * d2
+    if span > 1:  # a real span: undo the fold
+      rate, how = unfold3(rr, az, rng, span, v_ego, prev, dt, prev2, dt2)
+    else:  # no span in 0x1A3 (not seen on the logs): take the rates as sent
+      rate, how = rr, np.zeros(len(rr), dtype=np.int8)
+    self.history = (self.history + [(scan_index, rr, az, rng, span)])[-2:]
+
+    keep = how != 2  # detections the unfold left out are not used
+    az_k, rng_k, rate_k = az[keep], rng[keep], rate[keep]
+    self.check_side(rate_k, az_k, rng_k, v_ego, yaw)  # the side, from this drive's turns, until it is decided
+    if self.orientation is None:  # not known: no detections go out
+      return None
+    amplitude = f["CAN_DET_AMPLITUDE"][keep] if self.amplitude else None
+    return Scan(dt=dt,
+                d=np.cos(az_k) * rng_k,  # m from the front of the car
+                y=-self.orientation * np.sin(az_k) * rng_k,  # m, in the car frame's y axis, left is positive
+                rate=rate_k, amplitude=amplitude)
+
+
 class CanFdRadar:
   """The interface's work for this radar; radar_interface.py RadarInterface.update hands it every CAN batch."""
   def __init__(self, CP: structs.CarParams):
     can = CanBus(CP)
     self.bus = can.radar  # bus 1 (with the harness offset)
-    self.platform = CP.carFingerprint
-    self.known = KNOWN_ORIENTATION.get(CP.carFingerprint)  # the platform's orientation from Ford's records, if any
-    self.orientation = self.known  # the sign of the side in use; None: not yet known, 0x3D7 is published instead
-    self.side = SideCheck()  # checks it on this drive
-    self.side_failed = False  # the check disagreed with the records: 0x3D7 for the rest of the drive
+    self.front = RadarFrontEnd(CP.carFingerprint)  # the scans: decoded, unfolded, with the side (shared with the nudge)
     self.steer_assist = SteerAssistRadar()  # 0x3D7 as one track, while the side isn't known
     self.steer_assist_pts: dict = {}
-    # the headers through comma's parser for its timeout and validity checks (canError); the slots are decoded below
+    # the headers through comma's parser for its timeout and validity checks (canError); the slots are decoded by front
     self.rcp = CANParser(RADAR.DELPHI_MRR_CANFD, [("MRR_Header_InformationDetections", 20), ("MRR_Header_SensorCoverage", 20)], can.radar)
     # vEgo for the unfold and the creep gate (the interface sees only CAN): the ABS's speed, BrakeSysFeatures 0x415, as
-    # carstate.py reads it; compensated yaw 0x077 (with 0x091 fallback); reverse gear 0x05A/0x176; and the camera's
-    # 0x3D7 object. Kept as bytes by the frame loop below and decoded only at a scan
+    # carstate.py reads it; the compensated yaw 0x077 (0x091 before its first sample); Reverse from 0x05A / 0x176; and
+    # the camera's 0x3D7 object. Kept as bytes by the frame loop below and decoded only at a scan: a comma parser for
+    # each would walk every frame of every 10 ms batch again
     self.main_bus, self.camera_bus = can.main, can.camera
     pt = DBCFile("ford_lincoln_base_pt")
     self.speed_sig = pt.msgs[SPEED_ADDR].sigs["Veh_V_ActlBrk"]
-    self.yaw_comp_sig = pt.msgs[YAW_COMP_ADDR].sigs["VehYawComp_W_Actl"]  # 0x077 deg/s, ABS bias-compensated
-    self.yaw_sig = pt.msgs[YAW_ADDR].sigs["VehYaw_W_Actl"]  # 0x091 rad/s fallback
-    self.gear_sig = pt.msgs[GEAR_ADDR].sigs["TrnRng_D_RqGsm"]  # 0x05A CAN FD shifter position
-    self.gear_fallback_sig = pt.msgs[GEAR_FALLBACK_ADDR].sigs["TrnRng_D_Rq"]  # 0x176 PCM gear fallback
+    self.yaw_comp_sig = pt.msgs[YAW_COMP_ADDR].sigs["VehYawComp_W_Actl"]  # 0x077, deg/s, the ABS's compensated yaw
+    self.yaw_sig = pt.msgs[YAW_ADDR].sigs["VehYaw_W_Actl"]  # 0x091, rad/s
+    self.gear_sig = pt.msgs[GEAR_ADDR].sigs["TrnRng_D_RqGsm"]  # 0x05A, the shifter's position
+    self.gear_fallback_sig = pt.msgs[GEAR_FALLBACK_ADDR].sigs["TrnRng_D_Rq"]  # 0x176, the PCM's
     cam = pt.msgs[STEER_ASSIST_DATA_ADDR].sigs
     self.cam_sigs = (cam["CmbbObjConfdnc_D_Stat"], cam["CmbbObjDistLong_L_Actl"], cam["CmbbObjDistLat_L_Actl"])
     self.cam_all_sigs = {name: cam[name] for name in ("CmbbObjConfdnc_D_Stat", "CmbbObjDistLong_L_Actl", "CmbbObjDistLat_L_Actl",
                                                        "CmbbObjRelLong_V_Actl")}
     self.speed_raw: bytes | None = None  # the latest 0x415
-    self.yaw_comp_raw: bytes | None = None  # the latest valid 0x077 (BrakeSnData_3)
-    self.yaw_raw: bytes | None = None  # the latest 0x091 (Yaw_Data_FD1)
-    self.gear_raw: bytes | None = None  # the latest 0x05A (Gear_Shift_by_Wire_FD1)
-    self.gear_fallback_raw: bytes | None = None  # the latest 0x176 (PowertrainData_10)
+    self.yaw_comp_raw: bytes | None = None  # the latest 0x077
+    self.yaw_raw: bytes | None = None  # the latest 0x091
+    self.gear_raw: bytes | None = None  # the latest 0x05A
+    self.gear_fallback_raw: bytes | None = None  # the latest 0x176
     self.camera_raw: bytes | None = None  # the latest 0x3D7
-    self.camera_ts: int | None = None  # ns, timestamp of the latest 0x3D7 frame
-    self.last_ts: int = 0  # ns, latest CAN batch timestamp seen by update()
-    dbc = DBCFile(RADAR.DELPHI_MRR_CANFD)
-    self.scan_index_sig = dbc.msgs[HEADER_INFO].sigs["CAN_SCAN_INDEX"]  # 0x1A0's scan counter
-    self.coverage_sig = dbc.msgs[HEADER_COVERAGE].sigs["CAN_DOPPLER_COVERAGE"]  # 0x1A3's span, m/s
-    self.decoder = SlotDecoder()
-    self.raw = [bytes(FRAME_BYTES)] * N_FRAMES  # the latest bytes of each detection frame
-    self.fresh = np.zeros(N_FRAMES, dtype=bool)  # which detection frames came since the last scan ended
-    self.header_info = bytes(8)  # the latest 0x1A0
-    self.history: list = []  # the two previous scans: (scan index, rr, az, rng, span)
+    self.camera_ts: int | None = None  # ns, when it came
+    self.last_ts: int = 0  # ns, the latest CAN batch's time
     self.tracker = ObjectTracker()
     self.result = None  # the last scan's (trackId, dRel, yRel, vRel)
-    self.prev_scan_index: int | None = None  # previous 16-bit CAN_SCAN_INDEX to detect frozen scans
-    self.scan_freeze_cnt = 0  # consecutive scans with unchanged CAN_SCAN_INDEX
-    self.unavailable_hold = 0  # scans remaining in post-unfreeze unavailable hold
-    self.radar_unavailable = False  # True while in Reverse, frozen CAN_SCAN_INDEX, or post-unfreeze hold
-    self.seen_scan = False  # True once at least one 0x1A3 scan has arrived
-    self.no_scan_updates = 0  # consecutive update() calls without a 0x1A3 scan
+    self.seen_scan = False  # a scan has ended since car start
+    self.no_scan_updates = 0  # update() calls in a row in which no scan ended
+
+  # the front end's state, under the names this class had before the split
+  @property
+  def orientation(self) -> float | None:
+    return self.front.orientation
+
+  @property
+  def known(self) -> float | None:
+    return self.front.known
+
+  @property
+  def side(self) -> SideCheck:
+    return self.front.side
+
+  @property
+  def side_failed(self) -> bool:
+    return self.front.side_failed
+
+  @property
+  def radar_unavailable(self) -> bool:
+    return self.front.unavailable
 
   def update(self, can_packets) -> structs.RadarDataT | None:
     if can_packets and not isinstance(can_packets[0], list | tuple):  # one packet, as CANParser.update also takes
       can_packets = [can_packets]
     scans = 0
     for ts, frames in can_packets:
-      self.last_ts = ts  # ns, advance batch clock for 0x3D7 staleness check
+      self.last_ts = ts  # ns, the clock 0x3D7's age is measured on
       for address, dat, src in frames:
         if src != self.bus:  # not the radar bus:
           if src == self.main_bus and address == SPEED_ADDR:  # ...the ABS's speed: keep it
             self.speed_raw = dat
-          elif src == self.main_bus and address == YAW_COMP_ADDR:  # ...ABS compensated yaw (0x077)
+          elif src == self.main_bus and address == YAW_COMP_ADDR:  # ...the compensated yaw rate, for the side check
             self.yaw_comp_raw = dat
-          elif src == self.main_bus and address == YAW_ADDR:  # ...raw yaw fallback (0x091)
+          elif src == self.main_bus and address == YAW_ADDR:  # ...the yaw rate before 0x077's first sample
             self.yaw_raw = dat
-          elif src == self.main_bus and address == GEAR_ADDR:  # ...CAN FD shifter gear (0x05A)
+          elif src == self.main_bus and address == GEAR_ADDR:  # ...the shifter's position
             self.gear_raw = dat
-          elif src == self.main_bus and address == GEAR_FALLBACK_ADDR:  # ...PCM gear fallback (0x176)
+          elif src == self.main_bus and address == GEAR_FALLBACK_ADDR:  # ...the PCM's, before 0x05A has come
             self.gear_fallback_raw = dat
-          elif src == self.camera_bus and address == STEER_ASSIST_DATA_ADDR:  # ...the camera's object (0x3D7)
+          elif src == self.camera_bus and address == STEER_ASSIST_DATA_ADDR:  # ...the camera's object: keep it
             self.camera_raw = dat
-            self.camera_ts = ts  # ns, record freshness timestamp
+            self.camera_ts = ts
           continue
-        if DET_START <= address <= DET_END:  # a detection frame: keep its bytes
-          self.raw[address - DET_START] = dat
-          self.fresh[address - DET_START] = True
-        elif address == HEADER_INFO:  # 0x1A0: keep it for the scan index
-          self.header_info = dat
-        elif address == HEADER_COVERAGE:  # 0x1A3: the scan is complete (its slot frames and 0x1A0 came first)
-          self._scan(dat)
+        if self.front.frame(address, dat):  # a radar frame; 0x1A3 ended a scan
+          self._scan()
           scans += 1
     self.rcp.update(can_packets)  # comma's timeout checks on the headers
-    can_valid = self.rcp.can_valid  # read once per update (mutates can_invalid_cnt when invalid)
-    if scans:  # at least one 0x1A3 scan ended in this batch:
+    can_valid = self.rcp.can_valid  # read once an update (reading it counts the invalid ones)
+    if scans:
       self.seen_scan = True
       self.no_scan_updates = 0
     else:  # no scan ended in this batch:
       self.no_scan_updates += 1
-      # stay silent while headers are valid, or during startup grace before the first scan arrives
+      # nothing to publish (card publishes radarTracks only on a scan) while the headers are valid, or before the
+      # first scan of a car start
       if can_valid or (not self.seen_scan and self.no_scan_updates < CAN_ERROR_STARTUP_UPDATES):
         return None
       ret = structs.RadarData()
-      ret.errors.canError = True  # headers timed out with total 0x1A3 loss: surface canError to radard
+      ret.errors.canError = True  # the headers timed out and no scan comes at all: radard reports it
       return ret
 
     ret = structs.RadarData()
     if not can_valid:  # a header timed out or is invalid:
       ret.errors.canError = True  # ...radard reports it
-    if self.radar_unavailable:  # reverse gear, frozen CAN_SCAN_INDEX, or post-unfreeze hold — emit no leads
+    if self.front.unavailable:  # Reverse, a scan index standing still, or the hold after it: no tracks
       ret.errors.radarUnavailableTemporary = True
       return ret
-    if self.orientation is None or self.result is None:  # the side isn't known (yet): the camera's 0x3D7 object, as with the setting off
+    if self.front.orientation is None or self.result is None:  # the side isn't known (yet): the camera's 0x3D7 object, as with the setting off
       ret.points = self.camera_track()
       return ret
     ids, d, y, v = self.gate(*self.result)
@@ -577,67 +743,38 @@ class CanFdRadar:
     return self._value(self.speed_sig, self.speed_raw) * CV.KPH_TO_MS if self.speed_raw is not None else 0.0
 
   def yaw_rate(self) -> float | None:
-    """rad/s, left-positive: prefers ABS bias-compensated 0x077 (VehYawComp_W_Actl), falling back to 0x091."""
-    if self.yaw_comp_raw is not None:  # BrakeSnData_3 (0x077) arrived: use it unless it is the 0xFFE power-up filler
+    """rad/s, left-positive: the ABS's compensated 0x077 (VehYawComp_W_Actl), or 0x091 before its first sample."""
+    if self.yaw_comp_raw is not None:  # 0x077 came: use it unless it is the power-up pattern
       deg_s = self._value(self.yaw_comp_sig, self.yaw_comp_raw)
       if deg_s < YAW_COMP_NO_SAMPLE:
-        return deg_s * CV.DEG_TO_RAD  # deg/s -> rad/s, left-positive
+        return deg_s * CV.DEG_TO_RAD
     return self._value(self.yaw_sig, self.yaw_raw) if self.yaw_raw is not None else None
 
   def in_reverse(self) -> bool:
-    """True when main-bus gear telemetry reports Reverse (0x05A TrnRng_D_RqGsm == 1, fallback 0x176 TrnRng_D_Rq == 1)."""
-    if self.gear_raw is not None:  # Gear_Shift_by_Wire_FD1 (0x05A) is the primary CAN FD shifter signal
+    """The car is in Reverse (0x05A TrnRng_D_RqGsm, or 0x176 TrnRng_D_Rq before 0x05A has come)."""
+    if self.gear_raw is not None:
       return int(self._value(self.gear_sig, self.gear_raw)) == GEAR_REVERSE
-    if self.gear_fallback_raw is not None:  # PowertrainData_10 (0x176) fallback if 0x05A hasn't arrived
+    if self.gear_fallback_raw is not None:
       return int(self._value(self.gear_fallback_sig, self.gear_fallback_raw)) == GEAR_REVERSE
     return False
 
   def _reset_tracking(self) -> None:
-    """Clear in-flight tracks and scan history when unavailable, keeping trackIds monotonic."""
-    next_id = self.tracker.next_id  # never reuse pre-reverse trackIds across reverse transitions
+    """Drop the tracks while the radar is unavailable. trackIds are never reused."""
+    next_id = self.tracker.next_id
     self.tracker = ObjectTracker()
     self.tracker.next_id = next_id
-    self.history.clear()
     self.result = None
     self.steer_assist_pts.clear()
 
-  def _check_reverse_or_frozen(self, scan_index: int) -> bool:
-    """Guard against Reverse gear and frozen CAN_SCAN_INDEX so stale/reverse scans never emit leads or bias SideCheck."""
-    if self.prev_scan_index is not None and scan_index == self.prev_scan_index:  # scan counter stopped advancing:
-      self.scan_freeze_cnt += 1
-    else:  # counter advancing normally (or first scan):
-      self.scan_freeze_cnt = 0
-    self.prev_scan_index = scan_index
-
-    if self.scan_freeze_cnt >= SCAN_FREEZE_COUNT:  # frozen CAN_SCAN_INDEX (radar stopped scanning, e.g. in Reverse):
-      self.unavailable_hold = SCAN_UNAVAILABLE_HOLD  # re-arm 0.9 s post-unfreeze hold while radar re-stabilizes
-      self._reset_tracking()
-      self.radar_unavailable = True
-      return True
-
-    if self.in_reverse():  # vehicle shifted into Reverse: suppress all leads immediately
-      self._reset_tracking()
-      self.radar_unavailable = True
-      return True
-
-    if self.unavailable_hold > 0:  # hold unavailable briefly after unfreezing so wake-up clutter cannot leak
-      self.unavailable_hold -= 1
-      self._reset_tracking()
-      self.radar_unavailable = True
-      return True
-
-    self.radar_unavailable = False
-    return False
-
   def camera_fresh(self) -> bool:
-    """True when the latest 0x3D7 (Steer_Assist_Data) frame arrived within CAMERA_TIMEOUT_NS (0.5 s) of last_ts."""
+    """The latest 0x3D7 came within CAMERA_TIMEOUT_NS of the latest CAN batch."""
     if self.camera_raw is None or self.camera_ts is None:
       return False
     return 0 <= (self.last_ts - self.camera_ts) <= CAMERA_TIMEOUT_NS
 
   def camera_track(self) -> list:
     """The camera's 0x3D7 object as radar_ext.py's one track (radar_interface.py's STEER_ASSIST_DATA path)."""
-    if not self.camera_fresh():  # never publish a stale 0x3D7 track after 0.5 s dropout
+    if not self.camera_fresh():  # a 0x3D7 that stopped coming is not published
       self.steer_assist_pts.clear()
       return []
     assert self.camera_raw is not None
@@ -645,27 +782,25 @@ class CanFdRadar:
                              self.steer_assist_pts)
     return list(self.steer_assist_pts.values())
 
-  def check_side(self, rate, az, rng, v_ego) -> None:
-    """Feed the side check; act once it decides: start the radar's tracks (side not known), or drop back to 0x3D7 for
-    the drive (it disagrees with Ford's records)."""
-    if self.side.orientation is not None or self.side_failed:
+  def _side_changed(self, before: float | None) -> None:
+    """What this class does when the front end's side changed: learned (the radar's tracks from now on, with ids after
+    0x3D7's), or dropped for the drive (0x3D7 again)."""
+    now = self.front.orientation
+    if now == before:
       return
-    found = self.side.update(rate, az, rng, v_ego, self.yaw_rate())
-    if found is None:
-      return
-    carlog.info({"event": "ford_canfd_radar_side", "platform": str(self.platform), "known": self.known, "found": found,
-                 "slope_m": round(self.side.slope, 2), "detections": self.side.n})
-    if self.known is None:  # learned: the radar's tracks from now on, with ids after 0x3D7's
-      self.orientation = found
+    if now is not None:  # learned
       self.tracker.next_id = max(self.tracker.next_id, self.steer_assist.track_id + 1)
-    elif found != self.known:  # the records say otherwise: something isn't what they say, so 0x3D7 for this drive
-      carlog.error({"event": "ford_canfd_radar_side_mismatch", "platform": str(self.platform), "known": self.known, "found": found})
-      self.side_failed = True
-      self.orientation = None
+    else:  # the check disagreed with Ford's records
       self.steer_assist_pts.clear()
 
+  def check_side(self, rate, az, rng, v_ego) -> None:
+    """Feed the side check with this class's yaw rate (the front end does it on every scan)."""
+    before = self.front.orientation
+    self.front.check_side(rate, az, rng, v_ego, self.yaw_rate())
+    self._side_changed(before)
+
   def camera_object(self) -> tuple[float, float] | None:
-    """The camera's 0x3D7 object (distance m, side m, left positive), or None when unreported or stale > 0.5 s."""
+    """The camera's 0x3D7 object (distance m, side m, left positive), or None when it reports none or stopped coming."""
     if not self.camera_fresh():
       return None
     assert self.camera_raw is not None
@@ -686,51 +821,14 @@ class CanFdRadar:
     out = ~in_box | near_cam
     return ids[out], d[out], y[out], v[out]
 
-  def scan_detections(self, coverage: bytes):
-    """One scan's valid detections: (scan index, span m/s, each field's values for the slots used)."""
-    scan_index = self.scan_index_sig.get_raw_value(self.header_info)
-    span = self.coverage_sig.get_raw_value(coverage) * self.coverage_sig.factor + self.coverage_sig.offset
-    buf = b"".join(dat.ljust(FRAME_BYTES, b"\x00")[:FRAME_BYTES] for dat in self.raw)  # 0x135 padded to 64 bytes
-    fields = SCAN_FIELDS + ("CAN_DET_AZ_QUALITY_LOW",) if DROP_AZ_QUALITY_LOW else SCAN_FIELDS
-    f = self.decoder.decode(np.frombuffer(buf, dtype=np.uint8).reshape(N_FRAMES, FRAME_BYTES), fields)
-    # a slot of this scan (its frame came since the last scan ended), marked valid by the radar. Not the slots' own 2-bit
-    # scan index: the 2024+ F-150's radar leaves it 0 (seen on a logged drive), while the 2021-23
-    # F-150's and the Escape's count it with the header
-    use = self.decoder.slot_exists & (f["CAN_DET_VALID_LEVEL"] == 1) & np.repeat(self.fresh, SLOTS)
-    self.fresh[:] = False
-    if DROP_AZ_QUALITY_LOW:  # off (see above)
-      use &= f["CAN_DET_AZ_QUALITY_LOW"] == 0
-    return scan_index, span, {k: a[use] for k, a in f.items()}
-
-  def _scan(self, coverage: bytes) -> None:
-    scan_index, span, f = self.scan_detections(coverage)
-    if self._check_reverse_or_frozen(scan_index):  # reverse gear, frozen scan index, or post-unfreeze hold
+  def _scan(self) -> None:
+    """The scan the front end just completed, into the tracker."""
+    before = self.front.orientation
+    scan = self.front.scan(self.v_ego(), self.yaw_rate(), self.in_reverse())
+    self._side_changed(before)
+    if self.front.unavailable:  # Reverse or a frozen scan index: no tracks carry over
+      self._reset_tracking()
       return
-    rr, az, rng = f["CAN_DET_RANGE_RATE"], f["CAN_DET_AZIMUTH"], f["CAN_DET_RANGE"]  # m/s (folded), rad, m
-    v_ego = self.v_ego()  # m/s
-
-    # the two previous scans, when they are the last ones (the scan index steps by one a scan)
-    prev = prev2 = None
-    dt, dt2 = DT_SCAN, 2 * DT_SCAN
-    if self.history:
-      d1 = (scan_index - self.history[-1][0]) & 0xFFFF  # scans since the last one kept
-      if 0 < d1 < 4:  # recent enough to pair with:
-        prev, dt = self.history[-1][1:], DT_SCAN * d1
-        if len(self.history) > 1:
-          d2 = (scan_index - self.history[-2][0]) & 0xFFFF
-          if d1 < d2 < 6:
-            prev2, dt2 = self.history[-2][1:], DT_SCAN * d2
-    if span > 1:  # a real span: undo the fold
-      rate, how = unfold3(rr, az, rng, span, v_ego, prev, dt, prev2, dt2)
-    else:  # no span in 0x1A3 (not seen on the logs): take the rates as sent
-      rate, how = rr, np.zeros(len(rr), dtype=np.int8)
-    self.history = (self.history + [(scan_index, rr, az, rng, span)])[-2:]
-
-    keep = how != 2  # detections the unfold left out are not used
-    az_k, rng_k, rate_k = az[keep], rng[keep], rate[keep]
-    self.check_side(rate_k, az_k, rng_k, v_ego)  # the side, from this drive's turns, until it is decided
-    if self.orientation is None:  # not known: no tracks (update publishes 0x3D7)
+    if scan is None:  # the side isn't known: no tracks (update publishes 0x3D7)
       return
-    d = np.cos(az_k) * rng_k  # m from the front of the car
-    y = -self.orientation * np.sin(az_k) * rng_k  # m, in the car frame's y axis, left is positive
-    self.result = self.tracker.update(d, y, rate_k, dt=dt)  # predict across the scan gap
+    self.result = self.tracker.update(scan.d, scan.y, scan.rate, dt=scan.dt)  # dt: the prediction spans a dropped scan

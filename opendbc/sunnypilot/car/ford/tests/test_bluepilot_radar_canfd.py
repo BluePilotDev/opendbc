@@ -102,13 +102,13 @@ class TestDecode(unittest.TestCase):
       if not any(addr == rc.HEADER_COVERAGE for addr, _, _ in pkt[1]):
         for addr, dat, src in pkt[1]:
           if src == 1 and rc.DET_START <= addr <= rc.DET_END:
-            radar.raw[addr - rc.DET_START] = dat
+            radar.front.raw[addr - rc.DET_START] = dat
         continue
       for addr, dat, src in pkt[1]:
         if src == 1 and rc.DET_START <= addr <= rc.DET_END:
-          radar.raw[addr - rc.DET_START] = dat
-      buf = b"".join(d.ljust(64, b"\x00") for d in radar.raw)
-      f = radar.decoder.decode(np.frombuffer(buf, dtype=np.uint8).reshape(rc.N_FRAMES, rc.FRAME_BYTES))
+          radar.front.raw[addr - rc.DET_START] = dat
+      buf = b"".join(d.ljust(64, b"\x00") for d in radar.front.raw)
+      f = radar.front.decoder.decode(np.frombuffer(buf, dtype=np.uint8).reshape(rc.N_FRAMES, rc.FRAME_BYTES))
       for field in rc.FIELDS:
         for i, k in SLOTS:
           self.assertAlmostEqual(f[field][(i - 1) * rc.SLOTS + k - 1], cp.vl[f"MRR_Detection_{i:03d}"][f"{field}_{i:02d}_{k:02d}"],
@@ -187,11 +187,11 @@ class TestSide(unittest.TestCase):
   def side(self, platform, az):
     radar = rc.CanFdRadar(CarInterface.get_non_essential_params(platform))
     feed_speed_and_camera(radar, 10.0)
-    radar.history = []
+    radar.front.history = []
     f = {"CAN_DET_RANGE_RATE": np.array([-10.0]), "CAN_DET_AZIMUTH": np.array([az]), "CAN_DET_RANGE": np.array([20.0])}
-    with unittest.mock.patch.object(radar, "scan_detections", return_value=(0, 35.5742, f)), \
+    with unittest.mock.patch.object(radar.front, "scan_detections", return_value=(0, 35.5742, f)), \
          unittest.mock.patch.object(radar.tracker, "update", return_value=None) as tracker:
-      radar._scan(b"")
+      radar._scan()
     d, y, v = tracker.call_args.args  # what the tracker was given: the detection's position
     return None, d, y, v
 
@@ -440,7 +440,10 @@ def scan_ranges(packets, platform=CAR.FORD_F_150_MK14):
   radar = rc.CanFdRadar(CarInterface.get_non_essential_params(platform))
   radar.result = (np.zeros(0, np.int64),) + (np.zeros(0),) * 3  # no tracks: only the detections are looked at
   out = []
-  with unittest.mock.patch.object(radar, "_scan", side_effect=lambda coverage: out.append(np.sort(radar.scan_detections(coverage)[2]["CAN_DET_RANGE"]))):
+
+  def ranges():
+    out.append(np.sort(radar.front.scan_detections(radar.front.coverage)[2]["CAN_DET_RANGE"]))
+  with unittest.mock.patch.object(radar, "_scan", side_effect=ranges):
     for pkt in packets:
       radar.update([pkt])
   return out
@@ -562,8 +565,8 @@ class TestReverseAndFrozenGuard(unittest.TestCase):
     f = {"CAN_DET_RANGE_RATE": np.array([-10.0]), "CAN_DET_AZIMUTH": np.array([0.0]), "CAN_DET_RANGE": np.array([30.0])}
 
     def run_scan(si: int):
-      with unittest.mock.patch.object(radar, "scan_detections", return_value=(si, 35.5742, f)):
-        radar._scan(b"")
+      with unittest.mock.patch.object(radar.front, "scan_detections", return_value=(si, 35.5742, f)):
+        radar._scan()
 
     for si in range(1, 7):
       run_scan(si)
@@ -649,8 +652,8 @@ class TestDroppedScansAndRadarLoss(unittest.TestCase):
     def run_scan(k: int):
       f = {"CAN_DET_RANGE_RATE": np.array([-25.0 + span]), "CAN_DET_AZIMUTH": np.array([0.0]),
            "CAN_DET_RANGE": np.array([80.0 - 25.0 * rc.DT_SCAN * k])}
-      with unittest.mock.patch.object(radar, "scan_detections", return_value=(k, span, f)):
-        radar._scan(b"")
+      with unittest.mock.patch.object(radar.front, "scan_detections", return_value=(k, span, f)):
+        radar._scan()
       return radar.result
     for k in range(6):
       res = run_scan(k)
@@ -684,6 +687,50 @@ class TestDroppedScansAndRadarLoss(unittest.TestCase):
     last_scan = next(f for _, f in reversed(packets) if any(a == rc.HEADER_COVERAGE and s == 1 for a, _, s in f))
     rec = RI.update([(t + 10_000_000, last_scan)])
     self.assertTrue(rec is not None and not rec.errors.canError)
+
+
+class TestRadarFrontEnd(unittest.TestCase):
+  """The front end on its own, as BluePilot's radard uses it for the in-lane nudge: frames in, car-frame detections out."""
+  @staticmethod
+  def run_front(front, v_ego=23.0, reverse=False):
+    _, packets = load()
+    scans = []
+    for _, frames in packets:
+      for address, dat, src in frames:
+        if src == 1 and front.frame(address, dat):
+          scans.append(front.scan(v_ego, None, reverse))
+    return scans
+
+  def test_logged_scans_in_the_car_frame(self):
+    front = rc.RadarFrontEnd(CAR.FORD_F_150_MK14, amplitude=True)
+    scans = self.run_front(front)
+    self.assertEqual(len(scans), 60)
+    self.assertTrue(all(s is not None for s in scans))
+    last = scans[-1]
+    self.assertGreater(len(last.d), 20)
+    self.assertEqual(len(last.d), len(last.amplitude))
+    self.assertAlmostEqual(last.dt, rc.DT_SCAN)
+    # at 23 m/s a standing object closes at 23 m/s, past the folded window's -23: unfolded, most detections are standing
+    standing = np.abs(last.rate + 23.0 * last.d / np.hypot(last.d, last.y)) < 1.5
+    self.assertGreater(standing.mean(), 0.5)
+
+  def test_the_side_is_the_platforms(self):
+    f150 = self.run_front(rc.RadarFrontEnd(CAR.FORD_F_150_MK14))[-1]
+    escape = self.run_front(rc.RadarFrontEnd(CAR.FORD_ESCAPE_MK4_5))[-1]
+    np.testing.assert_allclose(f150.y, -escape.y)
+    np.testing.assert_allclose(f150.d, escape.d)
+
+  def test_no_detections_until_the_side_is_known(self):
+    front = rc.RadarFrontEnd(CAR.FORD_EXPEDITION_MK4)  # no record: learned on the drive
+    self.assertIsNone(front.orientation)
+    self.assertTrue(all(s is None for s in self.run_front(front)))
+    self.assertFalse(front.unavailable)
+
+  def test_no_detections_in_reverse(self):
+    front = rc.RadarFrontEnd(CAR.FORD_F_150_MK14)
+    self.assertTrue(all(s is None for s in self.run_front(front, reverse=True)))
+    self.assertTrue(front.unavailable)
+    self.assertEqual(front.side.n, 0)
 
 
 if __name__ == "__main__":
