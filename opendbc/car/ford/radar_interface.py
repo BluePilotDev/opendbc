@@ -1,14 +1,11 @@
-import numpy as np
-from typing import cast
-from collections import defaultdict
 from math import cos, sin
-from dataclasses import dataclass
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.values import DBC, RADAR
 from opendbc.car.interfaces import RadarInterfaceBase
+from opendbc.sunnypilot.car.ford.bluepilot.radar_mrr import DelphiMrrTracker, create_delphi_mrr_radar_can_parser  # BluePilot
 from opendbc.sunnypilot.car.ford.bluepilot.radar_ext import STEER_ASSIST_DATA_ADDR, SteerAssistRadar, create_steer_assist_data_parser
 
 DELPHI_ESR_RADAR_MSGS = list(range(0x500, 0x540))
@@ -19,56 +16,7 @@ DELPHI_MRR_RADAR_MSG_COUNT = 64
 
 DELPHI_MRR_RADAR_RANGE_COVERAGE = {0: 42, 1: 164, 2: 45, 3: 175}  # scan index to detection range (m)
 DELPHI_MRR_MIN_LONG_RANGE_DIST = 30  # meters
-DELPHI_MRR_CLUSTER_THRESHOLD = 5  # meters, lateral distance and relative velocity are weighted
 DELPHI_MRR_RADAR_UNAVAILABLE_HOLD_FRAMES = 33  # BluePilot: ~1 s of radar frames, see _update_delphi_mrr
-
-
-@dataclass
-class Cluster:
-  dRel: float = 0.0
-  yRel: float = 0.0
-  vRel: float = 0.0
-  trackId: int = 0
-
-
-def cluster_points(pts_l: list[list[float]], pts2_l: list[list[float]], max_dist: float) -> list[int]:
-  """
-  Clusters a collection of points based on another collection of points. This is useful for correlating clusters through time.
-  Points in pts2 not close enough to any point in pts are assigned -1.
-  Args:
-    pts_l: List of points to base the new clusters on
-    pts2_l: List of points to cluster using pts
-    max_dist: Max distance from cluster center to candidate point
-
-  Returns:
-    List of cluster indices for pts2 that correspond to pts
-  """
-
-  if not len(pts2_l):
-    return []
-
-  if not len(pts_l):
-    return [-1] * len(pts2_l)
-
-  max_dist_sq = max_dist ** 2
-  pts = np.array(pts_l)
-  pts2 = np.array(pts2_l)
-
-  # Compute squared norms
-  pts_norm_sq = np.sum(pts ** 2, axis=1)
-  pts2_norm_sq = np.sum(pts2 ** 2, axis=1)
-
-  # Compute squared Euclidean distances using the identity
-  # dist_sq[i, j] = ||pts2[i]||^2 + ||pts[j]||^2 - 2 * pts2[i] . pts[j]
-  dist_sq = pts2_norm_sq[:, np.newaxis] + pts_norm_sq[np.newaxis, :] - 2 * np.dot(pts2, pts.T)
-  dist_sq = np.maximum(dist_sq, 0.0)
-
-  # Find the closest cluster for each point and assign its index
-  closest_clusters = np.argmin(dist_sq, axis=1)
-  closest_dist_sq = dist_sq[np.arange(len(pts2)), closest_clusters]
-  cluster_idxs = np.where(closest_dist_sq < max_dist_sq, closest_clusters, -1)
-
-  return cast(list[int], cluster_idxs.tolist())
 
 
 def _create_delphi_esr_radar_can_parser(CP) -> CANParser:
@@ -79,24 +27,12 @@ def _create_delphi_esr_radar_can_parser(CP) -> CANParser:
 
 
 def _create_delphi_mrr_radar_can_parser(CP) -> CANParser:
-  messages = [
-    ("MRR_Header_InformationDetections", 33),
-    ("MRR_Header_SensorCoverage", 33),
-  ]
-
-  for i in range(1, DELPHI_MRR_RADAR_MSG_COUNT + 1):
-    msg = f"MRR_Detection_{i:03d}"
-    messages += [(msg, 33)]
-
-  return CANParser(RADAR.DELPHI_MRR, messages, CanBus(CP).radar)
+  return create_delphi_mrr_radar_can_parser(CP, DELPHI_MRR_RADAR_MSG_COUNT)
 
 
 class RadarInterface(RadarInterfaceBase):
   def __init__(self, CP, CP_SP):
     super().__init__(CP, CP_SP)
-
-    self.points: list[list[float]] = []
-    self.clusters: list[Cluster] = []
 
     self.radar = DBC[CP.carFingerprint].get(Bus.radar)
     self.scan_index_invalid_cnt = 0
@@ -112,6 +48,9 @@ class RadarInterface(RadarInterfaceBase):
     elif self.radar == RADAR.DELPHI_MRR:
       self.rcp = _create_delphi_mrr_radar_can_parser(CP)
       self.trigger_msg = DELPHI_MRR_RADAR_HEADER_ADDR
+      # BluePilot: 16.67 Hz (0,1)+(2,3) scan-pair accumulation and track stability
+      self.mrr_tracker = DelphiMrrTracker()
+      # End BluePilot
     elif self.radar == RADAR.STEER_ASSIST_DATA:  # BluePilot
       self.rcp = create_steer_assist_data_parser(CP)
       self.trigger_msg = STEER_ASSIST_DATA_ADDR
@@ -162,7 +101,8 @@ class RadarInterface(RadarInterfaceBase):
           del self.pts[ii]
 
   def _update_delphi_mrr(self, rcp: CANParser, ret: structs.RadarData):
-    headerScanIndex = int(rcp.vl["MRR_Header_InformationDetections"]['CAN_SCAN_INDEX']) & 0b11
+    header_scan_full = int(rcp.vl["MRR_Header_InformationDetections"]['CAN_SCAN_INDEX'])
+    headerScanIndex = header_scan_full & 0b11
 
     # In reverse, the radar continually sends the last messages. Mark this as invalid
     if (self.prev_headerScanIndex + 1) % 4 != headerScanIndex:
@@ -173,8 +113,7 @@ class RadarInterface(RadarInterfaceBase):
 
     if self.radar_unavailable_cnt >= 5:
       self.pts.clear()
-      self.points.clear()
-      self.clusters.clear()
+      self.mrr_tracker.reset()
       ret.errors.radarUnavailableTemporary = True
       self.radar_unavailable_hold_frames = DELPHI_MRR_RADAR_UNAVAILABLE_HOLD_FRAMES  # BluePilot: re-armed while frozen
       return True
@@ -185,14 +124,9 @@ class RadarInterface(RadarInterfaceBase):
     if self.radar_unavailable_hold_frames > 0:
       self.radar_unavailable_hold_frames -= 1
       self.pts.clear()
-      self.points.clear()
-      self.clusters.clear()
+      self.mrr_tracker.reset()
       ret.errors.radarUnavailableTemporary = True
       return True
-
-    # Use points with Doppler coverage of +-60 m/s, reduces similar points
-    if headerScanIndex not in (2, 3):
-      return False
 
     if DELPHI_MRR_RADAR_RANGE_COVERAGE[headerScanIndex] != int(rcp.vl["MRR_Header_SensorCoverage"]["CAN_RANGE_COVERAGE"]):
       self.scan_index_invalid_cnt += 1
@@ -203,6 +137,9 @@ class RadarInterface(RadarInterfaceBase):
     if self.scan_index_invalid_cnt >= 5:
       ret.errors.wrongConfig = True
 
+    # BluePilot: collect all 4 scan modes into (0, 1) and (2, 3) pairs for 16.67 Hz tracking
+    detections: list[tuple[float, float, float]] = []
+    # End BluePilot
     for ii in range(1, DELPHI_MRR_RADAR_MSG_COUNT + 1):
       msg = rcp.vl[f"MRR_Detection_{ii:03d}"]
 
@@ -228,50 +165,10 @@ class RadarInterface(RadarInterfaceBase):
         dRel = cos(azimuth) * dist                              # m from front of car
         yRel = -sin(azimuth) * dist                             # in car frame's y axis, left is positive
 
-        self.points.append([dRel, yRel * 2, distRate * 2])
+        # BluePilot: pass physical (dRel, yRel, vRel) directly to DelphiMrrTracker
+        detections.append((dRel, yRel, distRate))
+        # End BluePilot
 
-    # Cluster and publish using stored points once we've cycled through all 4 scan modes
-    if headerScanIndex != 3:
-      return False
-
-    # Cluster points from this cycle against the centroids from the previous cycle
-    prev_keys = [[p.dRel, p.yRel * 2, p.vRel * 2] for p in self.clusters]
-    labels = cluster_points(prev_keys, self.points, DELPHI_MRR_CLUSTER_THRESHOLD)
-
-    points_by_track_id = defaultdict(list)
-    for idx, label in enumerate(labels):
-      if label != -1:
-        points_by_track_id[self.clusters[label].trackId].append(self.points[idx])
-      else:
-        points_by_track_id[self.track_id].append(self.points[idx])
-        self.track_id += 1
-
-    self.clusters = []
-    for idx, (track_id, pts) in enumerate(points_by_track_id.items()):
-      dRel = [p[0] for p in pts]
-      min_dRel = min(dRel)
-      dRel = sum(dRel) / len(dRel)
-
-      yRel = [p[1] for p in pts]
-      yRel = sum(yRel) / len(yRel) / 2
-
-      vRel = [p[2] for p in pts]
-      vRel = sum(vRel) / len(vRel) / 2
-
-      # FIXME: creating capnp RadarPoint and accessing attributes are both expensive, so we store a dataclass and reuse the RadarPoint
-      self.clusters.append(Cluster(dRel=dRel, yRel=yRel, vRel=vRel, trackId=track_id))
-
-      if idx not in self.pts:
-        self.pts[idx] = structs.RadarData.RadarPoint()
-
-      self.pts[idx].dRel = min_dRel
-      self.pts[idx].yRel = yRel
-      self.pts[idx].vRel = vRel
-      self.pts[idx].trackId = track_id
-
-    for idx in range(len(points_by_track_id), len(self.pts)):
-      del self.pts[idx]
-
-    self.points = []
-
-    return True
+    # BluePilot: buffer short-range scans (0, 2) and publish confirmed tracks on long-range scans (1, 3)
+    return self.mrr_tracker.update(header_scan_full, detections, self.pts, v_ego=getattr(rcp, "v_ego", None))
+    # End BluePilot
