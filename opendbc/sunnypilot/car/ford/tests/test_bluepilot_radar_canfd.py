@@ -3,6 +3,7 @@
 data/canfd_radar_scans.npz holds 60 logged scans (3 s) of a 2021 F-150 at 23 m/s: the CAN batches card would hand the
 interface (only the frames it reads), each scan's detections decoded with comma's CANParser on the DBC, and the
 unfolding a reference (per-detection) unfold3 gives them."""
+import math
 import os
 import unittest
 import unittest.mock
@@ -50,9 +51,21 @@ def feed_yaw(radar, yaw):
   radar.update([(0, [PACKER.make_can_msg("Yaw_Data_FD1", 0, {"VehYaw_W_Actl": yaw})])])
 
 
+def feed_yaw_comp(radar, yaw_deg_s, ts=0):
+  """Hand the interface a BrakeSnData_3 (0x077) at yaw_deg_s deg/s (left-positive)."""
+  radar.update([(ts, [PACKER.make_can_msg("BrakeSnData_3", 0, {"VehYawComp_W_Actl": yaw_deg_s})])])
+
+
+def feed_gear(radar, gear_val, ts=0, fallback=False):
+  """Hand the interface a main-bus gear frame (0x05A TrnRng_D_RqGsm or 0x176 TrnRng_D_Rq; 1 = Reverse, 3 = Drive)."""
+  msg = (PACKER.make_can_msg("PowertrainData_10", 0, {"TrnRng_D_Rq": gear_val}) if fallback
+         else PACKER.make_can_msg("Gear_Shift_by_Wire_FD1", 0, {"TrnRng_D_RqGsm": gear_val}))
+  radar.update([(ts, [msg])])
+
+
 def standing_scan(orientation, v_ego, yaw, x_m=4.0, n=40, seed=0):
   """One scan of standing objects as the radar sees them while turning (see radar_canfd.py SIDE_*): raw azimuths,
-  ranges and unfolded range rates for a radar x_m ahead of the turning centre."""
+  ranges and unfolded range rates for a radar x_m ahead of the turning center."""
   rng = np.random.default_rng(seed)
   az = rng.uniform(-0.6, 0.6, n)
   r = rng.uniform(8.0, 70.0, n)
@@ -375,7 +388,9 @@ class TestCreepGate(unittest.TestCase):
     self.assertIsNone(radar.camera_object())
     feed_speed_and_camera(radar, 12.5, cam_conf=3, cam_d=40.0, cam_y=-1.5)
     self.assertAlmostEqual(radar.v_ego(), 12.5, places=1)
-    d, y = radar.camera_object()
+    cam_obj = radar.camera_object()
+    assert cam_obj is not None
+    d, y = cam_obj
     self.assertAlmostEqual(d, 40.0, places=1)
     self.assertAlmostEqual(y, -1.5, places=1)
     feed_speed_and_camera(radar, 12.5, cam_conf=0, cam_d=40.0)
@@ -511,6 +526,164 @@ class TestSwitch(unittest.TestCase):
     CP_SP.flags = rc.FORD_SP_FLAG_CANFD_RADAR_ON_BUS
     rc.init_canfd_radar(CP, CP_SP, {rc.STARTUP_PARAM: True})
     self.assertFalse(CP_SP.flags & rc.FORD_SP_FLAG_CANFD_RADAR)
+
+
+class TestReverseAndFrozenGuard(unittest.TestCase):
+  """Reverse gear (0x05A / 0x176) and frozen CAN_SCAN_INDEX suppress false leads and protect SideCheck."""
+  def test_reverse_gear_suppresses_leads_and_sidecheck(self):
+    _, packets = load()
+    _, _, RI = car_start(CAR.FORD_F_150_MK14, True)
+    radar = RI.canfd
+    for pkt in packets[:100]:
+      RI.update([pkt])
+    self.assertIsNotNone(radar.result)
+    old_next_id = radar.tracker.next_id
+
+    feed_gear(radar, rc.GEAR_REVERSE, ts=packets[100][0])
+    rev_out = [r for r in (RI.update([pkt]) for pkt in packets[100:160]) if r is not None]
+    self.assertGreater(len(rev_out), 0)
+    self.assertTrue(all(r.errors.radarUnavailableTemporary and len(r.points) == 0 for r in rev_out))
+    self.assertEqual(radar.side.n, 0)
+
+    feed_gear(radar, 3, ts=packets[160][0])
+    drive_out = [r for r in (RI.update([pkt]) for pkt in packets[160:]) if r is not None]
+    self.assertTrue(drive_out and all(not r.errors.radarUnavailableTemporary for r in drive_out))
+    self.assertGreaterEqual(radar.tracker.next_id, old_next_id)
+
+    # 0x176 fallback also suppresses leads when 0x05A has not arrived
+    _, _, RI_fb = car_start(CAR.FORD_F_150_MK14, True)
+    feed_gear(RI_fb.canfd, rc.GEAR_REVERSE, ts=packets[0][0], fallback=True)
+    fb_out = [r for r in (RI_fb.update([pkt]) for pkt in packets[:40]) if r is not None]
+    self.assertTrue(fb_out and all(r.errors.radarUnavailableTemporary and len(r.points) == 0 for r in fb_out))
+
+  def test_frozen_scan_index_trips_unavailable_and_holds(self):
+    radar = rc.CanFdRadar(CarInterface.get_non_essential_params(CAR.FORD_F_150_MK14))
+    feed_speed_and_camera(radar, 10.0)
+    f = {"CAN_DET_RANGE_RATE": np.array([-10.0]), "CAN_DET_AZIMUTH": np.array([0.0]), "CAN_DET_RANGE": np.array([30.0])}
+
+    def run_scan(si: int):
+      with unittest.mock.patch.object(radar, "scan_detections", return_value=(si, 35.5742, f)):
+        radar._scan(b"")
+
+    for si in range(1, 7):
+      run_scan(si)
+    self.assertFalse(radar.radar_unavailable)
+    for _ in range(rc.SCAN_FREEZE_COUNT - 1):
+      run_scan(6)
+      self.assertFalse(radar.radar_unavailable)
+    run_scan(6)
+    self.assertTrue(radar.radar_unavailable)
+    self.assertIsNone(radar.result)
+    for h in range(rc.SCAN_UNAVAILABLE_HOLD):
+      run_scan(7 + h)
+      self.assertTrue(radar.radar_unavailable)
+    run_scan(7 + rc.SCAN_UNAVAILABLE_HOLD)
+    self.assertFalse(radar.radar_unavailable)
+
+
+class TestYaw077SideCheck(unittest.TestCase):
+  """SideCheck prefers bias-free 0x077 (VehYawComp_W_Actl) with exact lateral-offset geometry and 0x091 fallback."""
+  def test_prefers_0x077_ignores_filler_and_handles_lateral_offset(self):
+    radar = rc.CanFdRadar(CarInterface.get_non_essential_params(CAR.FORD_F_150_MK14_5))
+    feed_yaw_comp(radar, 0xFFE * 0.03663 - 75)  # 0xFFE power-up filler ignored
+    self.assertIsNone(radar.yaw_rate())
+    feed_yaw(radar, -0.25)  # biased 0x091 used only while 0x077 is filler
+    yaw = radar.yaw_rate()
+    assert yaw is not None
+    self.assertAlmostEqual(yaw, -0.25, places=3)
+
+    feed_yaw_comp(radar, math.degrees(0.12))  # valid 0x077 overrides biased 0x091
+    yaw = radar.yaw_rate()
+    assert yaw is not None
+    self.assertAlmostEqual(yaw, 0.12, delta=0.002)
+    for k in range(60):
+      radar.check_side(*standing_scan(-1.0, 12.0, 0.12, seed=k), 12.0)
+    self.assertEqual(radar.orientation, -1.0)
+    self.assertAlmostEqual(radar.side.slope, -4.0, delta=0.3)
+
+    # exact (w*sin(az), w*cos(az)) regressors recover slope cleanly with a 0.6 m lateral offset
+    rng = np.random.default_rng(42)
+    check = rc.SideCheck()
+    for _ in range(60):
+      az, r = rng.uniform(-0.6, 0.6, 40), rng.uniform(8.0, 70.0, 40)
+      rate = -15.0 * np.cos(az) - 4.0 * 0.15 * np.sin(az) + 0.6 * 0.15 * np.cos(az) + rng.normal(0.0, 0.05, 40)
+      if check.update(rate, az, r, 15.0, 0.15) is not None:
+        break
+    self.assertEqual(check.orientation, -1.0)
+    self.assertAlmostEqual(check.slope, -4.0, delta=0.15)
+
+
+class TestCameraStalenessTimeout(unittest.TestCase):
+  """0.5 s camera_ts staleness timeout on 0x3D7 for creep gate and fallback camera track."""
+  def test_0x3d7_times_out_for_creep_gate_and_fallback(self):
+    radar = rc.CanFdRadar(CarInterface.get_non_essential_params(CAR.FORD_F_150_MK14))
+    track = (np.array([7]), np.array([10.0]), np.array([0.2]), np.array([-1.0]))
+    speed = PACKER.make_can_msg("BrakeSysFeatures", 0, {"Veh_V_ActlBrk": 2.0 * 3.6})
+    cam = PACKER.make_can_msg("Steer_Assist_Data", 2, {"CmbbObjConfdnc_D_Stat": 3, "CmbbObjDistLong_L_Actl": 11.0,
+                                                       "CmbbObjDistLat_L_Actl": 0.0, "CmbbObjRelLong_V_Actl": -1.0})
+    t0 = 1_000_000_000
+    radar.update([(t0, [speed, cam])])
+    self.assertEqual(len(radar.gate(*track)[0]), 1)
+    self.assertEqual(len(radar.camera_track()), 1)
+
+    radar.update([(t0 + rc.CAMERA_TIMEOUT_NS, [speed])])  # boundary: still fresh
+    self.assertEqual(len(radar.gate(*track)[0]), 1)
+
+    radar.update([(t0 + rc.CAMERA_TIMEOUT_NS + 1, [speed])])  # past 0.5 s: stale
+    self.assertIsNone(radar.camera_object())
+    self.assertEqual(len(radar.gate(*track)[0]), 0)
+    self.assertEqual(radar.camera_track(), [])
+
+    radar.update([(t0 + rc.CAMERA_TIMEOUT_NS + 50_000_000, [speed, cam])])  # fresh again
+    self.assertEqual(len(radar.gate(*track)[0]), 1)
+
+
+class TestDroppedScansAndRadarLoss(unittest.TestCase):
+  """The tracker predicts over a dropped scan's real gap; a radar that stops sending is reported as canError."""
+  def test_dropped_scan_dt_and_can_error_on_0x1a3_loss(self):
+    # dropped-scan dt: -25 m/s lead keeps trackId across 2 dropped scans (d1=3, dt=0.15 s)
+    radar = rc.CanFdRadar(CarInterface.get_non_essential_params(CAR.FORD_F_150_MK14))
+    feed_speed_and_camera(radar, 25.0)
+    span = 35.5742
+
+    def run_scan(k: int):
+      f = {"CAN_DET_RANGE_RATE": np.array([-25.0 + span]), "CAN_DET_AZIMUTH": np.array([0.0]),
+           "CAN_DET_RANGE": np.array([80.0 - 25.0 * rc.DT_SCAN * k])}
+      with unittest.mock.patch.object(radar, "scan_detections", return_value=(k, span, f)):
+        radar._scan(b"")
+      return radar.result
+    for k in range(6):
+      res = run_scan(k)
+    res_after = run_scan(8)
+    self.assertEqual(list(res_after[0]), list(res[0]))
+    self.assertAlmostEqual(res_after[1][0], 80.0 - 25.0 * rc.DT_SCAN * 8, delta=0.1)
+
+    # startup grace then canError if 0x1A3 never arrives; post-scan loss surfaces canError and recovers
+    _, _, RI_boot = car_start(CAR.FORD_F_150_MK14, True)
+    t = 1_000_000_000
+    for _ in range(rc.CAN_ERROR_STARTUP_UPDATES - 1):
+      t += 10_000_000
+      self.assertIsNone(RI_boot.update([(t, [])]))
+    fault = RI_boot.update([(t + 10_000_000, [])])
+    self.assertTrue(fault is not None and fault.errors.canError and len(fault.points) == 0)
+
+    _, packets = load()
+    _, _, RI = car_start(CAR.FORD_F_150_MK14, True)
+    for pkt in packets:
+      RI.update([pkt])
+    t = packets[-1][0]
+    for _ in range(50):
+      t += 10_000_000
+      self.assertIsNone(RI.update([(t, [])]))
+    late = []
+    for _ in range(10):
+      t += 10_000_000
+      if (r := RI.update([(t, [])])) is not None:
+        late.append(r)
+    self.assertTrue(late and all(r.errors.canError and len(r.points) == 0 for r in late))
+    last_scan = next(f for _, f in reversed(packets) if any(a == rc.HEADER_COVERAGE and s == 1 for a, _, s in f))
+    rec = RI.update([(t + 10_000_000, last_scan)])
+    self.assertTrue(rec is not None and not rec.errors.canError)
 
 
 if __name__ == "__main__":
