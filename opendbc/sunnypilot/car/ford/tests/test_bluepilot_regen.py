@@ -2,6 +2,8 @@
 import unittest
 from types import SimpleNamespace as NS
 
+from opendbc.car import structs
+
 from opendbc.car.ford.values import CarControllerParams
 from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import (FORD_FLAG_BP_CHARGING_DATA, FORD_FLAG_BP_HEV_CLUSTER_DATA)
 from opendbc.sunnypilot.car.ford.bluepilot.interfaces_ext import apply_regen_safety_param
@@ -105,11 +107,11 @@ class TestRegenGates(unittest.TestCase):
   def test_the_panda_bit_needs_a_bev_with_a_pack_limit_and_the_toggle(self):
     for flags, toggle, expected in ((FORD_FLAG_BP_CHARGING_DATA, "1", True), (FORD_FLAG_BP_CHARGING_DATA, "0", False),
                                     (FORD_FLAG_BP_HEV_CLUSTER_DATA, "1", False), (0, "1", False)):
-      CP_SP = NS(safetyParam=0)
-      apply_regen_safety_param(NS(brand="ford", flags=flags), CP_SP, {"BPLongRegenBlend": toggle})
+      CP_SP = structs.CarParamsSP()
+      apply_regen_safety_param(structs.CarParams(brand="ford", flags=flags), CP_SP, {"BPLongRegenBlend": toggle})
       self.assertEqual(bool(CP_SP.safetyParam & FordSafetyFlagsBP.REGEN_BLEND), expected, (flags, toggle))
-    CP_SP = NS(safetyParam=0)
-    apply_regen_safety_param(NS(brand="toyota", flags=FORD_FLAG_BP_CHARGING_DATA), CP_SP, {"BPLongRegenBlend": "1"})
+    CP_SP = structs.CarParamsSP()
+    apply_regen_safety_param(structs.CarParams(brand="toyota", flags=FORD_FLAG_BP_CHARGING_DATA), CP_SP, {"BPLongRegenBlend": "1"})
     self.assertEqual(CP_SP.safetyParam, 0)
 
 
