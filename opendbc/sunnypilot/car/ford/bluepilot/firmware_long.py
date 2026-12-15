@@ -1,9 +1,9 @@
 """BluePilot's opt-in Ford ACC sender. The host must select it at startup and while driving."""
 import numpy as np
 
-from opendbc.car import structs
+from opendbc.car import rate_limit, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.ford.values import CAR, CarControllerParams
+from opendbc.car.ford.values import CAR
 from opendbc.sunnypilot.car.ford.bluepilot.acc_continental import AccCommandExplorer
 from opendbc.sunnypilot.car.ford.bluepilot.acc_veoneer import AccCommandVeoneer, AutoResumeExt
 from opendbc.sunnypilot.car.ford.bluepilot.longitudinal_ext import BPX_LONG_PARAMS, coasting
@@ -41,25 +41,25 @@ def read_acc_feedback(cp, ret) -> dict:
   # Optional 50 Hz message. After ten missed frames use the same fallback as a car without torque feedback.
   fresh = ts_07d != 0 and cp.last_nonempty_nanos - ts_07d < 200_000_000
   brake_torque = float(raw_brk_tq) if fresh and raw_brk_tq < 32760 else None
+  brake = cp.vl["DesiredTorqBrk"]
   return {
-    "accel": cp.vl["DesiredTorqBrk"]["VehLongOvrGnd_A_Est"],
+    "accel": brake["VehLongOvrGnd_A_Est"],
     "propulsion_at_min": cp.vl["EngBrakeData"]["PrplTqMnSat_B_Actl"] == 1,
-    "brake_at_min": cp.vl["DesiredTorqBrk"]["AccBrkTotTqMn_B_Actl"] == 1,
-    "brake_active": cp.vl["DesiredTorqBrk"]["AccBrkActv_B_Actl"] == 1,
-    "stop_active": cp.vl["DesiredTorqBrk"]["AccStopActv_B_ActlBrk"] == 1,
+    "brake_at_min": brake["AccBrkTotTqMn_B_Actl"] == 1,
+    "brake_active": brake["AccBrkActv_B_Actl"] == 1,
+    "stop_active": brake["AccStopActv_B_ActlBrk"] == 1,
     "brake_torque": brake_torque,
     "cruise_active": ret.cruiseState.enabled,
     "override": cp.vl["EngBrakeData"]["CcOvrrdActv_B_Actl"] == 1,
     "gas_pressed": ret.gasPressed,
     "brake_pressed": ret.brakePressed,
-    "stopped": cp.vl["DesiredTorqBrk"]["VehStop_D_Stat"] == 1,
+    "stopped": brake["VehStop_D_Stat"] == 1,
   }
 
 
 class FirmwareLongitudinal:
   def __init__(self, CP):
-    command = AccCommandExplorer if CP.carFingerprint in FORD_CONTINENTAL_VLE_CARS else AccCommandVeoneer
-    self.command = command(CarControllerParams.ACCEL_MIN)
+    self.command = AccCommandExplorer() if CP.carFingerprint in FORD_CONTINENTAL_VLE_CARS else AccCommandVeoneer()
     self.resume = AutoResumeExt(CP)
     self.explorer = CP.carFingerprint == CAR.FORD_EXPLORER_MK6
     self.last_target: float | None = None
@@ -72,7 +72,7 @@ class FirmwareLongitudinal:
     target = float(np.clip(speed * CV.MS_TO_KPH, 0., 255.5))
     if CC.longActive and self.last_target is not None:
       # One signal step (0.5 km/h) per ACCDATA frame within an engagement.
-      target = float(np.clip(target, self.last_target - 0.5, self.last_target + 0.5))
+      target = rate_limit(target, self.last_target, -0.5, 0.5)
     self.last_target = target if CC.longActive else None
     return target
 
