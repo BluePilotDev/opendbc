@@ -10,7 +10,7 @@ from opendbc.bluepilot_lateral.hosts.sunnypilot.lateral import BluePilotLateral 
 from opendbc.bluepilot_lateral.can.fordcan_ext import with_angle_mode_bits  # BluePilot
 from opendbc.sunnypilot.car.ford.bluepilot import fordcan_ext  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.bluepilot.longitudinal_ext import LongitudinalExt  # BluePilot (bp-full)
-from opendbc.sunnypilot.car.ford.bluepilot.icbm import IcbmExt  # BluePilot (bp-full)
+from opendbc.sunnypilot.car.ford.bluepilot.icbm import IcbmExt, drop_held_set_buttons  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.bluepilot.hud_ext import HudExt  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.bluepilot.lka_ext import LkaExt  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.bluepilot import turn_request  # BluePilot (bp-full)
@@ -87,7 +87,8 @@ class CarController(CarControllerBase):
     elif ((CC.enabled or CC.latActive) and not self.CP.openpilotLongitudinalControl and CS.acc_tja_status_stock_values["Tja_D_Stat"] != 0
           and (self.frame % CarControllerParams.TJA_PRESS_STEP) < CarControllerParams.TJA_PRESS_FRAMES):
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, tja_toggle=True))
-    can_sends.extend(self.bp_icbm.update(CC_SP, CS, self.packer, self.CAN, self.frame))  # BluePilot (bp-full): ICBM set-speed presses
+    can_sends = drop_held_set_buttons(can_sends)  # BluePilot (bp-full): cancel/resume/TJA frames don't replay a held Set+/Set-
+    can_sends.extend(self.bp_icbm.update(CC, CC_SP, CS, self.packer, self.CAN, self.frame))  # BluePilot (bp-full): ICBM set-speed presses
     can_sends.extend(CS.bp_mads_main_off.update_controller(CC, CC_SP, CS, self.packer, self.CAN, self.frame))  # BluePilot (bp-full): TRON main ends MADS
 
     # send lka msg at 33Hz
