@@ -25,30 +25,20 @@ LAUNCH_END_SPEED = 2.0  # m/s: leave standstill launch state once rolling past t
 AUTO_RESUME_OFF = 0      # ACCDATA (0x186) AccAutoResum_D_Rq: idle
 AUTO_RESUME_PENDING = 1  # ACCDATA (0x186) AccAutoResum_D_Rq: armed while stopped, waiting for resume trigger
 AUTO_RESUME_ACTIVE = 2   # ACCDATA (0x186) AccAutoResum_D_Rq: actively releasing standstill hold
-AUTO_RESUME_MIN_PENDING_TIME = 0.10  # s minimum Pending dwell before 1 -> 2 transition
+AUTO_RESUME_PENDING_FRAMES = round(0.10 / (DT_CTRL * CarControllerParams.ACC_CONTROL_STEP))  # 50 Hz
 AUTO_RESUME_FALLBACK_FRAMES = round(0.30 / DT_CTRL)  # 0.30 s at 100 Hz before 0x083 RES fallback
 
 
 class AccCommandVeoneer:
   """Veoneer TriCore split-range ACC command (2021-23 F-150 & F-150 Lightning)."""
 
-  def __init__(self, accel_min: float = CarControllerParams.ACCEL_MIN,
-               accel_max: float = CarControllerParams.ACCEL_MAX):
-    self.accel_min = accel_min
-    self.accel_max = accel_max
+  def __init__(self):
     self.dt = DT_CTRL * CarControllerParams.ACC_CONTROL_STEP
-    self.brake_request = False
+    self.reset()
     self.brake_accel = 0.0
-    self.shortfall = 0.0
     self.time_since_accel_request = SHORTFALL_HOLD_TIME
-    self.propulsion_time = 0.0  # s spent continuously in propulsion
-    self.brake_above_frames = 0
     self.stopping_last = False  # True if the previous 50 Hz frame was in stopping state
     self.launch = False
-
-  def brake_min(self, v_ego: float) -> float:
-    # Lower deceleration limit (m/s^2) at current speed v_ego (m/s), clamped inside safety accel_min.
-    return max(float(np.interp(v_ego, BRAKE_MIN_BP, BRAKE_MIN_V)), self.accel_min)
 
   def reset(self) -> None:
     # Clear brake latch, shortfall integrator, and handover timers when disengaging or leaving stop.
@@ -64,7 +54,9 @@ class AccCommandVeoneer:
     else:
       self.time_since_accel_request = min(self.time_since_accel_request + self.dt, SHORTFALL_HOLD_TIME)
 
-    if is_coasting and accel >= 0.0:  # Coast Downhills releases brake latch immediately and suppresses re-latching
+    unloaded = feedback["brake_at_min"] or self.brake_above_frames * self.dt >= BRAKE_ABOVE_MEASURED_TIME - self.dt / 2
+    release = self.brake_request and accel_meas_valid and accel > accel_meas + BRAKE_RELEASE_MARGIN and unloaded
+    if release or (is_coasting and accel >= 0.0):
       self.brake_request = False
       self.shortfall = 0.0
       self.brake_above_frames = 0
@@ -79,12 +71,6 @@ class AccCommandVeoneer:
       if below_coasting and (propulsion_at_min or self.shortfall >= np.interp(v_ego, SHORTFALL_BP, SHORTFALL_V)):
         self.brake_request = True
         self.brake_accel = accel
-    elif accel_meas_valid and accel > accel_meas + BRAKE_RELEASE_MARGIN and (
-      feedback["brake_at_min"] or self.brake_above_frames * self.dt >= BRAKE_ABOVE_MEASURED_TIME - self.dt / 2
-    ):  # currently braking and setpoint rose above measured accel with brakes unloaded: release back to propulsion
-      self.brake_request = False
-      self.shortfall = 0.0
-      self.brake_above_frames = 0
 
   def update(self, long_active: bool, accel: float, v_ego: float, stopping: bool, standstill: bool,
              feedback: dict, is_coasting: bool = False) -> tuple[float, float, bool, bool]:
@@ -95,10 +81,10 @@ class AccCommandVeoneer:
       self.launch = False
       return gas, 0.0, False, False
 
-    accel = float(np.clip(accel, self.accel_min, self.accel_max))
+    accel = float(np.clip(accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
     accel_meas = feedback["accel"]
     accel_meas_valid = abs(accel_meas) < ACCEL_MEAS_MAX_VALID
-    brake_min = self.brake_min(v_ego)
+    brake_min = float(np.interp(v_ego, BRAKE_MIN_BP, BRAKE_MIN_V))
 
     if stopping:  # openpilot requests a stop: hold stop_bit and decel_bit high with clamped brake command
       self.reset()
@@ -141,31 +127,25 @@ class AutoResumeExt:
 
   def __init__(self, CP):
     self.enabled = bool(CP.openpilotLongitudinalControl) and CP.carFingerprint == CAR.FORD_F_150_MK14
-    self.pending_time = 0.0
-    self.active_frames = 0   # 100 Hz frames spent in Active (AccAutoResum_D_Rq = 2)
-    self.active = False      # True while commanding 1 -> 2 hold release
+    self.pending_frames = 0  # 50 Hz ACCDATA
+    self.active_frames = 0   # 100 Hz button updates
 
   def suppress_resume_button(self, CC, CS) -> bool:
     """100 Hz button step: arm active 1 -> 2 release and suppress 0x083 RES for 0.30 s before fallback."""
-    armed = self.enabled and self.pending_time >= AUTO_RESUME_MIN_PENDING_TIME - 1e-6
-    self.active = armed and bool(CC.longActive) and bool(CC.cruiseControl.resume) and bool(CS.out.cruiseState.standstill)
-    suppress = self.active and self.active_frames < AUTO_RESUME_FALLBACK_FRAMES
-    self.active_frames = self.active_frames + 1 if self.active else 0
-    return suppress
+    armed = self.enabled and self.pending_frames >= AUTO_RESUME_PENDING_FRAMES
+    active = armed and CC.longActive and CC.cruiseControl.resume and CS.out.cruiseState.standstill
+    self.active_frames = self.active_frames + 1 if active else 0
+    return 0 < self.active_frames <= AUTO_RESUME_FALLBACK_FRAMES
 
   def update_acc(self, CC, CS, stopping: bool) -> tuple[int, bool]:
     """50 Hz ACC step: returns (AccAutoResum_D_Rq, acc_stopping)."""
-    if not self.enabled:  # non-F-150 or stock ACC: pass stopping through unchanged with AccAutoResum_D_Rq = 0
+    if not self.enabled or not CC.longActive:
+      self.pending_frames = 0
       return AUTO_RESUME_OFF, stopping
-    if not CC.longActive:  # longitudinal disengaged: reset Pending dwell
-      self.pending_time = 0.0
-      return AUTO_RESUME_OFF, stopping
-    if self.active:  # active release: send AccAutoResum_D_Rq = 2 and clear AccStopStat_B_Rq
+    if self.active_frames:
       return AUTO_RESUME_ACTIVE, False
     if (stopping and CS.acc_feedback["stopped"]) or (CS.out.cruiseState.standstill and not CC.cruiseControl.resume):
-      # Stopped or held at standstill: send Pending (1) and accumulate dwell up to 0.10 s
-      self.pending_time = min(self.pending_time + DT_CTRL * CarControllerParams.ACC_CONTROL_STEP,
-                              AUTO_RESUME_MIN_PENDING_TIME)
+      self.pending_frames = min(self.pending_frames + 1, AUTO_RESUME_PENDING_FRAMES)
       return AUTO_RESUME_PENDING, stopping
-    self.pending_time = 0.0  # rolling normally: return to Off (0)
+    self.pending_frames = 0
     return AUTO_RESUME_OFF, stopping
