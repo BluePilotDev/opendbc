@@ -56,10 +56,6 @@ PARK_AID_FRONT = ("ParkAid_Aud_Warn_Stat", ("PrkAidSnsFlCrnr_D_Stat", "PrkAidSns
 PARK_AID_REAR = ("ParkAid_Aud_Warn_Stat2", ("PrkAidSnsRlCrnr_D_Stat", "PrkAidSnsRlCntr_D_Stat", "PrkAidSnsRrCntr_D_Stat",
                                             "PrkAidSnsRrCrnr_D_Stat"))
 PARK_AID_STALE_FRAMES = 100  # car state updates (1 s at 100 Hz) without a new frame before the zones count as gone
-# camera ACCDATA (0x186, 50 Hz) freshness watchdog for CmbbEngTqMn_B_Rq (bit 52): if the camera stops updating
-# 0x186 for 200 ms (20 updates at 100 Hz = 10 missed 50 Hz frames), clear stock_aeb_torque_cut so a stale 1
-# cannot latch engine-torque cut indefinitely mid-AEB
-CAMERA_ACCDATA_MAX_AGE_FRAMES = 20  # 0.20 s at 100 Hz
 
 HEV_POWER_FLOW_MODES = {
   0: "", 1: "Hybrid Drive", 2: "Charging HV Battery", 3: "Idle", 4: "Idle with Charging", 5: "Electric Drive",
@@ -121,7 +117,6 @@ class CarStateExt:
     self.main_cruise_pressed_recently = False
     self.car_state_bp: dict = {}
     self.park_aid_seen: dict[str, tuple[int, int]] = {}  # frame timestamp and age in updates per message
-    self.accdata_186_ts, self.accdata_186_age = 0, CAMERA_ACCDATA_MAX_AGE_FRAMES  # camera 0x186 freshness watchdog
     self.lane_change_disp_stock: dict | None = None  # the camera's last 0x4D6 frame, once one has arrived
     if _canfd_automatic(CP):
       self.canfd_shifter_values = CANDefine(DBC[CP.carFingerprint][Bus.pt]).dv["Gear_Shift_by_Wire_FD1"]["TrnRng_D_RqGsm"]
@@ -243,15 +238,6 @@ class CarStateExt:
                      socMaxPerc=batt3["BattTracSoc_Pc_MxPrtct"], socActual=batt4["BattTracSoc2_Pc_Actl"])
 
     return dict(hybridDrive=drive, hybridBattery=battery, brakeLightStatus=lights, gps=car_state_bp_gps(cp))
-
-  def camera_aeb_torque_cut(self, cp_cam) -> bool:
-    """Camera ACCDATA (0x186, 50 Hz) AEB engine-torque cut with 200 ms freshness watchdog so a camera dropout mid-AEB
-    cannot latch CmbbEngTqMn_B_Rq on indefinitely."""
-    active = bool(cp_cam.vl["ACCDATA"]["CmbbEngTqMn_B_Rq"])  # read first so CANParser registers ACCDATA (0x186)
-    ts = cp_cam.ts_nanos["ACCDATA"]["CmbbEngTqMn_B_Rq"]
-    self.accdata_186_age = 0 if ts != self.accdata_186_ts else min(self.accdata_186_age + 1, CAMERA_ACCDATA_MAX_AGE_FRAMES)
-    self.accdata_186_ts = ts
-    return active and ts != 0 and self.accdata_186_age < CAMERA_ACCDATA_MAX_AGE_FRAMES
 
   def _park_aid_fresh(self, cp_cam, msg: str, sig: str) -> bool:
     """A frame of `msg` arrived in the last PARK_AID_STALE_FRAMES updates: an optional message keeps its last values

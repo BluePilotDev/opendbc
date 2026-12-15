@@ -56,7 +56,6 @@ class CarController(CarControllerBase):
     self.anti_overshoot_curvature_last = 0
     self.accel = 0.0
     self.gas = 0.0
-    self.actuated_accel = 0.0  # BluePilot: last longitudinal command actually sent (propulsion or braking)
     self.brake_request = False
     self.main_on_last = False
     self.lkas_enabled_last = False
@@ -166,8 +165,9 @@ class CarController(CarControllerBase):
 
         # The stock system has been seen rate limiting the brake accel to 5 m/s^3,
         # however even 3.5 m/s^3 causes some overshoot with a step response.
-        # BluePilot: start the brake ramp from at most 0 m/s^2 so braking from positive propulsion does not waste time crossing zero
-        accel = max(accel, min(self.accel, 0.0) - (3.5 * CarControllerParams.ACC_CONTROL_STEP * DT_CTRL))
+        # BluePilot: the brake ramp starts at zero when switching from propulsion to braking.
+        previous = min(self.accel, 0.) if actuators.accel < 0. else self.accel
+        accel = max(accel, previous - (3.5 * CarControllerParams.ACC_CONTROL_STEP * DT_CTRL))
         # End BluePilot
 
       accel = float(np.clip(accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
@@ -193,14 +193,10 @@ class CarController(CarControllerBase):
       # BluePilot (bp-full): BP longitudinal and its own brake/pre-charge requests replace brake_request above
       accel, gas, brake_actuate, precharge_actuate = self.bp_long.update(CC, CC_SP, CS, accel, gas, accel_due_to_pitch)
       can_sends.append(fordcan_ext.create_acc_msg(self.packer, self.CAN, CC.longActive, gas, accel, stopping,
-                                                  brake_actuate, precharge_actuate, v_ego_kph=V_CRUISE_MAX,
-                                                  aeb_torque_cut=CS.stock_aeb_torque_cut))  # BluePilot: the camera's AEB torque cut
+                                                  brake_actuate, precharge_actuate, v_ego_kph=V_CRUISE_MAX))
 
       self.accel = accel
       self.gas = gas
-      # BluePilot: actual longitudinal command sent (propulsion when propelling, else brake request)
-      self.actuated_accel = gas if (not brake_actuate and gas != CarControllerParams.INACTIVE_GAS) else accel
-      # End BluePilot
 
     ### ui ###
     # BluePilot (bp-full): BP7's cluster display replaces upstream's UI block (sunnypilot/car/ford/bluepilot/hud_ext.py)
@@ -210,7 +206,9 @@ class CarController(CarControllerBase):
 
     new_actuators = actuators.as_builder()
     new_actuators.curvature = self.apply_curvature_last
-    new_actuators.accel = self.actuated_accel  # BluePilot: actual longitudinal command sent
+    # BluePilot: report the propulsion request when active, leaving the brake ramp independent.
+    new_actuators.accel = self.gas if self.gas != CarControllerParams.INACTIVE_GAS else self.accel
+    # End BluePilot
     new_actuators.gas = self.gas
 
     self.frame += 1

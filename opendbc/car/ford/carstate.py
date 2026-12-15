@@ -33,7 +33,6 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     CarStateBase.__init__(self, CP, CP_SP)
     MadsCarState.__init__(self, CP, CP_SP)
     CarStateExt.__init__(self, CP, CP_SP)  # BluePilot (bp-full): Edge MK2
-    self.stock_aeb_torque_cut = False  # BluePilot: the camera's AEB engine-torque cut, passed on in openpilot's ACCDATA
     self.bp = BluePilotCarStateExt(CP)  # BluePilot (bp-full)
     self.bp_mads_main_off = MadsMainOffExt(CP)  # BluePilot (bp-full): TRON main ends MADS
     self.steering_tx_blocked = 0  # BluePilot: steering frames the panda refused, counted by CarInterface.update
@@ -104,10 +103,6 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.espDisabled = cp.vl["Cluster_Info1_FD1"]["DrvSlipCtlMde_D_Rq"] != 0  # 0 is default mode
     # the PSCM stops lane assist (LaActAvail_D_Actl -> 0) when ABS is active
     ret.espActive = bool(cp.vl["DesiredTorqBrk"]["AbsActv_B_Actl"])
-    # BluePilot: or stability-control braking (StabCtlBrkActv_B_Actl, same frame, byte 2 bit 7). The steering module ramps
-    # lane centering out on either flag and reports Unavailable until both clear, so openpilot steps back with it. Read
-    # in the 2021-26 F-150, Mach-E, Escape and Bronco Sport steering modules' firmware
-    ret.espActive = ret.espActive or bool(cp.vl["DesiredTorqBrk"]["StabCtlBrkActv_B_Actl"])
 
     if self.CP.flags & FordFlags.CANFD:
       # this signal is always 0 on non-CAN FD cars
@@ -147,14 +142,6 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.accFaulted = cp.vl["EngBrakeData"]["CcStat_D_Actl"] in (1, 2)
     if not self.CP.openpilotLongitudinalControl:
       ret.accFaulted = ret.accFaulted or cp_cam.vl["ACCDATA"]["CmbbDeny_B_Actl"] == 1
-    # BluePilot: the brake module has withdrawn ACC braking (hot discs) and the PCM is not told, so cruise stays on asking
-    # for braking it no longer gets. The module's disc model sets AccBrkDis_B_Actl (DesiredTorqBrk, 0x213) at 450 degC,
-    # ramps its ACC brake torque to 0 over about 1.4 s, and holds the bit until the disc has cooled to 250 degC. Only with
-    # cruise on: the module also reads "not enabled" for its first 1-10 s after ignition, with cruise off. Its warning
-    # (AccBrkWarm_B_Actl, 50-100 degC earlier) is not a fault: it still brakes as cold then
-    if self.CP.openpilotLongitudinalControl and ret.cruiseState.enabled:
-      ret.accFaulted = ret.accFaulted or cp.vl["DesiredTorqBrk"]["AccBrkDis_B_Actl"] == 1
-    # End BluePilot
     self.bp_mads_main_off.update_carstate(ret, cp)  # BluePilot (bp-full): TRON main in MADS hides the truck's engage
 
     # gear
@@ -175,10 +162,6 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # safety
     ret.stockFcw = bool(cp_cam.vl["ACCDATA_3"]["FcwVisblWarn_B_Rq"])
     ret.stockAeb = bool(cp_cam.vl["ACCDATA_2"]["CmbbBrkDecel_B_Rq"])
-    # BluePilot: the camera's AEB engine-torque cut (its ACCDATA, 0x186, CmbbEngTqMn_B_Rq) with 200 ms freshness
-    # watchdog in carstate_ext.py so a camera dropout mid-AEB cannot latch engine-torque cut on
-    self.stock_aeb_torque_cut = self.bp.camera_aeb_torque_cut(cp_cam)
-    # End BluePilot
 
     # button presses
     ret.leftBlinker = cp.vl["Steering_Data_FD1"]["TurnLghtSwtch_D_Stat"] == 1
