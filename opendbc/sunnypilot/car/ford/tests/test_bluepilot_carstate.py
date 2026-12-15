@@ -242,6 +242,26 @@ def _kph(v):
   return v * CV.KPH_TO_MS
 
 
+class TestAccBrakeDenial(unittest.TestCase):
+  def test_brake_denial_source(self):
+    for car in (CAR.FORD_F_150_MK14, CAR.FORD_EXPLORER_MK6, CAR.FORD_ESCAPE_MK4, CAR.FORD_F_150_MK14_5):
+      for op_long in (True, False):
+        with self.subTest(car=str(car), op_long=op_long):
+          CP = _car_params(car, (0x5A,))
+          CP.openpilotLongitudinalControl = op_long
+          CI = CarInterface(CP, structs.CarParamsSP())
+          packer = CANPacker(DBC[car][Bus.pt])
+          pt, cam = CI.can_parsers[Bus.pt].bus, CI.can_parsers[Bus.cam].bus
+          CI.update([(0, [])])
+          for i, (abs_deny, cam_deny) in enumerate(((0, 0), (1, 0), (0, 1), (0, 0)), 1):
+            msgs = [
+              packer.make_can_msg("DesiredTorqBrk", pt, {"AccBrkDeny_B_Actl": abs_deny}),
+              packer.make_can_msg("ACCDATA", cam, {"CmbbDeny_B_Actl": cam_deny}),
+            ]
+            ret, _ = CI.update([(i * 20_000_000, msgs)])
+            self.assertEqual(ret.accFaulted, bool(abs_deny if op_long else cam_deny))
+
+
 class TestClusterSpeed(unittest.TestCase):
   """BP7: every Ford's dash speed (here the measured speed) reads 0 below 1.5 km/h and moves only by more than
   0.5 km/h. Speed steps over 2 m/s reset the speed filter to the wheel speed exactly; smaller ones settle with

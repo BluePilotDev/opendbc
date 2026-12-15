@@ -142,6 +142,11 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.accFaulted = cp.vl["EngBrakeData"]["CcStat_D_Actl"] in (1, 2)
     if not self.CP.openpilotLongitudinalControl:
       ret.accFaulted = ret.accFaulted or cp_cam.vl["ACCDATA"]["CmbbDeny_B_Actl"] == 1
+    else:
+      # BluePilot: the ABS's ACC monitor has latched on DesiredTorqBrk (0x213); check on every openpilot-longitudinal
+      # Ford since camera 0x186 is blocked under openpilot longitudinal
+      ret.accFaulted = ret.accFaulted or cp.vl["DesiredTorqBrk"]["AccBrkDeny_B_Actl"] == 1
+      # End BluePilot
     self.bp_mads_main_off.update_carstate(ret, cp)  # BluePilot (bp-full): TRON main in MADS hides the truck's engage
 
     # gear
