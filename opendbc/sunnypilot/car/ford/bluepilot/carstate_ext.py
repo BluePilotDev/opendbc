@@ -211,10 +211,11 @@ class CarStateExt:
     battery = dict(dataAvailable=False, voltHighLimit=0.0, voltLowLimit=0.0, voltActual=0.0, ampsActual=0.0,
                    socMinPerc=0.0, socMaxPerc=0.0, socActual=0.0)
 
-    # brake lights: the body control module's lamp status
+    # brake lights: the body control module's lamp status (BCM_Lamp_Stat_FD1, 0x3C3)
     lights_on = bool(cp.vl["BCM_Lamp_Stat_FD1"]["StopLghtOn_B_Stat"])
-    # openpilot longitudinal braking also lights them
-    if self.CP.openpilotLongitudinalControl:
+    if self.CP.openpilotLongitudinalControl and not (self.CP.flags & FordFlags.TRON):  # openpilot longitudinal (non-TRON): camera 0x186 is blocked
+      lights_on = lights_on or cp.vl["DesiredTorqBrk"]["AccBrkActv_B_Actl"] == 1  # ABS actual ACC braking status (DesiredTorqBrk, 0x213)
+    elif not self.CP.openpilotLongitudinalControl:  # stock ACC: camera ACCDATA (0x186) is active on the bus
       acc = cp_cam.vl["ACCDATA"]
       lights_on = lights_on or acc["AccBrkPrchg_B_Rq"] == 1 or acc["AccBrkDecel_B_Rq"] == 1
     lights = dict(dataAvailable=True, brakeLightsOn=lights_on)

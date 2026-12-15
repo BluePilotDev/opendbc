@@ -291,6 +291,43 @@ if __name__ == '__main__':
   unittest.main()
 
 
+class TestBrakeLightSources(unittest.TestCase):
+  def _step(self, car, op_long: bool, bcm_stop=0, abs_actv=0, cam_decel=0, cam_prchg=0):
+    CP = _car_params(car, (0x5A,))
+    CP.openpilotLongitudinalControl = op_long
+    CS = CarState(CP, structs.CarParamsSP())
+    parsers = CS.get_can_parsers(CP, structs.CarParamsSP())
+    packer = CANPacker(DBC[car][Bus.pt])
+    pt, cam = parsers[Bus.pt].bus, parsers[Bus.cam].bus
+    CS.update(parsers)
+    msgs = [
+      packer.make_can_msg("BCM_Lamp_Stat_FD1", pt, {"StopLghtOn_B_Stat": bcm_stop}),
+      packer.make_can_msg("DesiredTorqBrk", pt, {"AccBrkActv_B_Actl": abs_actv}),
+      packer.make_can_msg("ACCDATA", cam, {"AccBrkDecel_B_Rq": cam_decel, "AccBrkPrchg_B_Rq": cam_prchg}),
+    ]
+    for p in parsers.values():
+      p.update([(20_000_000, msgs)])
+    CS.update(parsers)
+    return bool(CS.bp.car_state_bp["brakeLightStatus"]["brakeLightsOn"])
+
+  def test_brake_lights(self):
+    for car in (CAR.FORD_F_150_MK14, CAR.FORD_EXPLORER_MK6, CAR.FORD_ESCAPE_MK4):
+      with self.subTest(car=str(car)):
+        # openpilot longitudinal: brake lights follow ABS + BCM, ignoring blocked camera ACCDATA
+        self.assertFalse(self._step(car, True, cam_decel=1, cam_prchg=1))
+        self.assertTrue(self._step(car, True, abs_actv=1))
+        self.assertTrue(self._step(car, True, bcm_stop=1))
+        # stock ACC: brake lights follow camera ACCDATA
+        self.assertTrue(self._step(car, False, cam_decel=1))
+        self.assertTrue(self._step(car, False, cam_prchg=1))
+        self.assertFalse(self._step(car, False, abs_actv=1))
+
+  def test_tron_openpilot_longitudinal_uses_bcm_only(self):
+    car = CAR.FORD_F_150_MK14_5
+    self.assertFalse(self._step(car, True, cam_decel=1, cam_prchg=1, abs_actv=1))
+    self.assertTrue(self._step(car, True, bcm_stop=1))
+
+
 class TestParkAid(unittest.TestCase):
   FRONT = {"PrkAidSnsFlCrnr_D_Stat": 14, "PrkAidSnsFlCntr_D_Stat": 9, "PrkAidSnsFrCntr_D_Stat": 2,
            "PrkAidSnsFrCrnr_D_Stat": 15, "FpaChime_D_Rq": 3, "RpaChime_D_Rq": 2}
