@@ -7,7 +7,7 @@ from collections import deque
 
 import numpy as np
 
-from opendbc.car import DT_CTRL
+from opendbc.car import DT_CTRL, rate_limit
 from opendbc.car.ford.values import CarControllerParams
 
 ACCEL_MEAS_MAX_VALID = 15.0  # m/s^2: ignore Fault (+17.905), Unknown (+17.87), and zero-frame (-17.9) on 0x213
@@ -68,10 +68,7 @@ EXPLORER_LAUNCH_RELEASE_RATE = 2.0            # m/s^3 upward gas ramp rate after
 class AccCommandExplorer:
   """Continental VLE ACC command (Explorer, Escape, Bronco Sport, Maverick)."""
 
-  def __init__(self, accel_min: float = CarControllerParams.ACCEL_MIN,
-               accel_max: float = CarControllerParams.ACCEL_MAX):
-    self.accel_min = accel_min
-    self.accel_max = accel_max
+  def __init__(self):
     self.dt = DT_CTRL * CarControllerParams.ACC_CONTROL_STEP
     self.brake_accel = 0.0
     self.time_since_accel_request = _VLE_SHORTFALL_HOLD_TIME
@@ -84,9 +81,6 @@ class AccCommandExplorer:
     self.reset()
     self._reset_launch()
     self._reset_override_launch()
-
-  def brake_min(self, v_ego: float) -> float:
-    return max(float(np.interp(v_ego, _VLE_BRAKE_MIN_BP, _VLE_BRAKE_MIN_V)), self.accel_min)
 
   def _reset_launch(self) -> None:
     # Clear stop-and-go launch shaping timers, ramp state, and bleed torque history.
@@ -115,14 +109,6 @@ class AccCommandExplorer:
       self.override_launch_time += self.dt
       if self.override_launch_time >= EXPLORER_OVERRIDE_LAUNCH_MAX_TIME - self.dt / 2:
         self._reset_override_launch()
-
-  def _start_brake_latch(self, accel: float, accel_meas: float, accel_meas_valid: bool, brake_min: float) -> None:
-    self.brake_request = True
-    brake_start = max(accel_meas, accel) if accel_meas_valid else min(accel, 0.0)
-    fall_rate = EXPLORER_BRAKE_FALL_EMERGENCY_RATE if accel < EXPLORER_BRAKE_FALL_EMERGENCY_ACCEL else EXPLORER_BRAKE_FALL_RATE
-    self.brake_accel = float(np.clip(max(accel, brake_start - fall_rate * self.dt), brake_min, self.accel_max))
-    self.brake_release_wait = 0.0
-    self.brake_unanswered_time = 0.0
 
   def _handle_inactive(self, cruise_active: bool, override: bool, gas_pressed: bool,
                        brake_pressed: bool) -> tuple[float, float, bool, bool, bool]:
@@ -171,23 +157,23 @@ class AccCommandExplorer:
     self.brake_accel = max(min(accel, 0.0), brake_min)
     return gas, self.brake_accel, True, self.stop_bit_sent, True
 
-  def _handle_cancel_pulse(self, accel: float, v_ego: float, accel_meas: float, accel_meas_valid: bool,
-                           brake_min: float) -> tuple[bool, tuple[float, float, bool, bool, bool] | None]:
-    want_brake_now = (not accel_meas_valid or accel < accel_meas) and accel < np.interp(v_ego, _VLE_COAST_BP, EXPLORER_COAST_V)
-    if want_brake_now:  # driver/planner asked for real braking mid-pulse: hand over to normal brake latch
-      self.cancel_pulse_frames = 0
-      self._start_brake_latch(accel, accel_meas, accel_meas_valid, brake_min)
-      return True, None
+  def _cancel_pulse(self, accel: float, accel_meas: float, accel_meas_valid: bool, brake_min: float) -> tuple[float, float, bool, bool, bool]:
     self.cancel_pulse_frames -= 1
     self.low_for = 0.0
     self.propulsion_time = 0.0
     pulse_ref = (accel_meas + EXPLORER_CANCEL_PULSE_MARGIN) if accel_meas_valid else EXPLORER_CANCEL_PULSE_MARGIN
-    pulse_accel = float(np.clip(max(accel, pulse_ref), brake_min, self.accel_max))
-    return False, (CarControllerParams.INACTIVE_GAS, pulse_accel, True, False, False)
+    pulse_accel = float(np.clip(max(accel, pulse_ref), brake_min, CarControllerParams.ACCEL_MAX))
+    return CarControllerParams.INACTIVE_GAS, pulse_accel, True, False, False
 
   def _update_brake_latch(self, accel: float, v_ego: float, accel_meas: float, accel_meas_valid: bool,
-                          brake_min: float, brake_torque: float | None, feedback: dict,
-                          is_coasting: bool = False) -> bool:
+                          brake_torque: float | None, feedback: dict, is_coasting: bool) -> None:
+    below_coasting = (not accel_meas_valid or accel < accel_meas) and accel < np.interp(v_ego, _VLE_COAST_BP, EXPLORER_COAST_V)
+    if self.cancel_pulse_frames:
+      if below_coasting:  # A new braking request interrupts the pulse immediately.
+        self.cancel_pulse_frames = 0
+        self.brake_request = True
+      return
+
     if accel > _VLE_SHORTFALL_HOLD_ACCEL:
       self.time_since_accel_request = 0.0
     else:
@@ -199,16 +185,14 @@ class AccCommandExplorer:
         self.shortfall = 0.0
       elif accel_meas_valid:
         self.shortfall = max(0.0, self.shortfall + (accel_meas - accel - _VLE_SHORTFALL_OFFSET) * self.dt)
-      below_coasting = (not accel_meas_valid or accel < accel_meas) and accel < np.interp(v_ego, _VLE_COAST_BP, EXPLORER_COAST_V)
       pos_accel_gate = not (accel_meas_valid and accel_meas > EXPLORER_BRAKE_ONSET_POS_ACCEL and accel > EXPLORER_BRAKE_ONSET_MILD_REQ)
       propulsion_at_min = feedback["propulsion_at_min"] and self.propulsion_time >= np.interp(
         v_ego, _VLE_PROPULSION_MIN_TIME_BP, _VLE_PROPULSION_MIN_TIME_V)
       rearmed = self.low_for >= EXPLORER_REARM_TIME - self.dt / 2  # require 0.1 s low bits before re-latching
       if below_coasting and pos_accel_gate and (propulsion_at_min or self.shortfall >= EXPLORER_SHORTFALL_V) and rearmed:
-        self._start_brake_latch(accel, accel_meas, accel_meas_valid, brake_min)
+        self.brake_request = True
         self.cancel_pulse_spent = False
-        return True
-      return False
+      return
 
     # 0x213 measured accel lags ~200 ms: while ABS is still actively braking and setpoint still asks for braking,
     # do not start a release from the lagging gap
@@ -220,26 +204,23 @@ class AccCommandExplorer:
     release_timed_out = self.brake_release_wait >= EXPLORER_BRAKE_RELEASE_TIMEOUT - self.dt / 2
     stuck_above = self.brake_above_frames * self.dt >= _VLE_BRAKE_ABOVE_MEASURED_TIME - self.dt / 2
     if want_release and (torque_at_floor or release_timed_out or stuck_above):
-      self.brake_request = False
-      self.shortfall = 0.0
-      self.brake_above_frames = 0
-      self.brake_release_wait = 0.0
-      self.brake_unanswered_time = 0.0
-      self.cancel_pulse_spent = False
+      self.reset()
       self.low_for = 0.0
-    return False
 
   def _step_active_braking(self, accel: float, v_ego: float, accel_meas: float, accel_meas_valid: bool,
                            brake_min: float, brake_just_latched: bool, brake_active: bool,
                            stop_active: bool) -> tuple[float, float, bool, bool, bool]:
     gas = CarControllerParams.INACTIVE_GAS
-    if not brake_just_latched:  # already latched on previous frame: apply falling or rising slew rate limit
-      if accel < self.brake_accel:  # deepening brake demand: rate-limit smoothly through zero (m/s^3)
-        fall_rate = EXPLORER_BRAKE_FALL_EMERGENCY_RATE if accel < EXPLORER_BRAKE_FALL_EMERGENCY_ACCEL else EXPLORER_BRAKE_FALL_RATE
-        self.brake_accel = max(accel, self.brake_accel - fall_rate * self.dt)
-      else:  # easing off brakes: rate-limit upward (m/s^3) by speed
-        self.brake_accel = min(accel, self.brake_accel + float(np.interp(v_ego, _VLE_BRAKE_RISE_BP, _VLE_BRAKE_RISE_V)) * self.dt)
-    self.brake_accel = max(self.brake_accel, brake_min)  # enforce speed-dependent lower brake clamp (m/s^2)
+    if brake_just_latched:
+      # Start the same ramp at measured acceleration when braking begins.
+      self.brake_accel = max(accel_meas, accel) if accel_meas_valid else accel
+      self.brake_release_wait = 0.0
+      self.brake_unanswered_time = 0.0
+
+    fall_rate = EXPLORER_BRAKE_FALL_EMERGENCY_RATE if accel < EXPLORER_BRAKE_FALL_EMERGENCY_ACCEL else EXPLORER_BRAKE_FALL_RATE
+    rise_rate = float(np.interp(v_ego, _VLE_BRAKE_RISE_BP, _VLE_BRAKE_RISE_V))
+    request = rate_limit(accel, self.brake_accel, -fall_rate * self.dt, rise_rate * self.dt)
+    self.brake_accel = float(np.clip(request, brake_min, CarControllerParams.ACCEL_MAX))
     self.brake_above_frames = (self.brake_above_frames + 1
                                if (accel_meas_valid and self.brake_accel > accel_meas + _VLE_BRAKE_ABOVE_MEASURED) else 0)
     self.propulsion_time = 0.0
@@ -307,20 +288,16 @@ class AccCommandExplorer:
       # Wait for ABS brakes to unload before commanding propulsion torque
       self.propulsion_time = 0.0
       return gas, 0.0, False, False, False
-    if brake_torque is not None and brake_torque > EXPLORER_BRAKE_RELEASE_TORQUE:  # residual brake torque still present
-      if v_ego > EXPLORER_CANCEL_PULSE_MIN_SPEED and not self.cancel_pulse_spent:  # moving and pulse not yet used
-        if accel > 0.0:  # positive gas requested against stuck brake torque: fire 6-frame cancel pulse
-          self.cancel_pulse_frames = EXPLORER_CANCEL_PULSE_FRAMES - 1
-          self.cancel_pulse_spent = True
-          self.low_for = 0.0
-          self.propulsion_time = 0.0
-          pulse_ref = (accel_meas + EXPLORER_CANCEL_PULSE_MARGIN) if accel_meas_valid else EXPLORER_CANCEL_PULSE_MARGIN
-          pulse_accel = float(np.clip(max(accel, pulse_ref), brake_min, self.accel_max))
-          return gas, pulse_accel, True, False, False
-        self.propulsion_time = 0.0
-        return gas, 0.0, False, False, False
-    else:  # residual torque cleared below 20 Nm: re-enable cancel pulse for any future event
+    residual = brake_torque is not None and brake_torque > EXPLORER_BRAKE_RELEASE_TORQUE
+    if not residual:
       self.cancel_pulse_spent = False
+    elif v_ego > EXPLORER_CANCEL_PULSE_MIN_SPEED and not self.cancel_pulse_spent:
+      if accel > 0.0:
+        self.cancel_pulse_spent = True
+        self.cancel_pulse_frames = EXPLORER_CANCEL_PULSE_FRAMES
+        return self._cancel_pulse(accel, accel_meas, accel_meas_valid, brake_min)
+      self.propulsion_time = 0.0
+      return gas, 0.0, False, False, False
     self.propulsion_time += self.dt
     return max(accel, CarControllerParams.MIN_GAS), 0.0, False, False, False
 
@@ -343,10 +320,10 @@ class AccCommandExplorer:
         self.need_rearm = False
       return CarControllerParams.INACTIVE_GAS, 0.0, False, False, False
 
-    accel = float(np.clip(accel, self.accel_min, self.accel_max))
+    accel = float(np.clip(accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
     accel_meas = feedback["accel"]
     accel_meas_valid = abs(accel_meas) < ACCEL_MEAS_MAX_VALID
-    brake_min = self.brake_min(v_ego)
+    brake_min = float(np.interp(v_ego, _VLE_BRAKE_MIN_BP, _VLE_BRAKE_MIN_V))
     brake_torque = feedback.get("brake_torque")
     stop_active = feedback.get("stop_active", False)
 
@@ -380,19 +357,13 @@ class AccCommandExplorer:
       # Exit launch shaping once rolling past 2.0 m/s or if brakes become active again
       self.launch = False
 
-    brake_just_latched = False
-    if self.cancel_pulse_frames > 0:
-      brake_just_latched, pulse_out = self._handle_cancel_pulse(accel, v_ego, accel_meas, accel_meas_valid, brake_min)
-      if pulse_out is not None:
-        return pulse_out
-
-    if not brake_just_latched:  # update split-range hysteresis latch
-      brake_just_latched = self._update_brake_latch(accel, v_ego, accel_meas, accel_meas_valid,
-                                                    brake_min, brake_torque, feedback, is_coasting=is_coasting)
-
+    was_braking = self.brake_request
+    self._update_brake_latch(accel, v_ego, accel_meas, accel_meas_valid, brake_torque, feedback, is_coasting)
+    if self.cancel_pulse_frames:
+      return self._cancel_pulse(accel, accel_meas, accel_meas_valid, brake_min)
     if self.brake_request:
       return self._step_active_braking(accel, v_ego, accel_meas, accel_meas_valid, brake_min,
-                                       brake_just_latched, feedback["brake_active"], stop_active)
+                                       not was_braking, feedback["brake_active"], stop_active)
 
     self.low_for = min(self.low_for + self.dt, EXPLORER_REARM_TIME)  # all brake bits low on this frame
     if not self.launch and stop_active and not feedback["brake_active"] and v_ego <= _VLE_LAUNCH_END_SPEED:
