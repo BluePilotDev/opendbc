@@ -40,11 +40,13 @@ class SteerAssistRadar:
       self.v_rel_history.clear()
       self.track_id += 1
 
-    v_rel = msg['CmbbObjRelLong_V_Actl']
+    # Both signals have 0.1 resolution. Remove DBC and float32 roundoff before comparing
+    # against the track threshold: one distance tick in 50 ms is exactly 2 m/s.
+    v_rel = round(msg['CmbbObjRelLong_V_Actl'], 1)
     if not new_track:
       # no relative speed reported: estimate it from the change in distance normalized by elapsed time (0.05 s/sample)
-      if abs(v_rel) < 1.0e-2:
-        self.v_rel_history.append(d_rel - pts[0].dRel)
+      if v_rel == 0.0:
+        self.v_rel_history.append(round(d_rel - pts[0].dRel, 1))
         v_rel = sum(self.v_rel_history) / (len(self.v_rel_history) * STEER_ASSIST_DATA_DT)  # m/s over the active window
       else:
         self.v_rel_history.clear()
