@@ -7,7 +7,7 @@ from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.interface import CarInterface
 from opendbc.car.ford.values import CAR, DBC, CarControllerParams
-from opendbc.sunnypilot.car.ford.bluepilot.longitudinal_ext import COAST_DOWNHILLS_ACTIVE, LongitudinalExt, coasting
+from opendbc.sunnypilot.car.ford.bluepilot.longitudinal_ext import LongitudinalExt
 
 MPH = 0.44704
 
@@ -128,19 +128,22 @@ class TestLongitudinalExt(unittest.TestCase):
     self.assertEqual(gas, CarControllerParams.INACTIVE_GAS)
 
   def test_coast_downhills_releases_brake_latch_and_suppresses_pitch_braking(self):
-    # absent param (older host / setting off) reads False
-    self.assertFalse(coasting(NS(params=[])))
-    self.assertTrue(coasting(NS(params=[NS(key=COAST_DOWNHILLS_ACTIVE, value=b"1")])))
+    # At zero acceleration a descent still requests braking until the host publishes a coast.
+    for params in ({}, {"coast_downhills_active": b"0"}):
+      _, _, brake, precharge = self.run_at(40, 0.0, 0.0, pitch=-0.5, **params)
+      self.assertTrue(brake and precharge)
 
-    # latch brakes on a descent first, then coasting at 0 m/s^2 drops brake/precharge even with -0.5 m/s^2 slope
-    _, _, brake, precharge = self.run_at(40, -0.5, CarControllerParams.INACTIVE_GAS, pitch=-0.5)
-    self.assertTrue(brake and precharge)
-    _, gas, brake, precharge = self.run_at(40, 0.0, 0.0, pitch=-0.5, **{COAST_DOWNHILLS_ACTIVE: b"1"})
+    # Use the key as sent by the host so a mismatch in the reader fails here.
+    _, gas, brake, precharge = self.run_at(40, 0.0, 0.0, pitch=-0.5, coast_downhills_active=b"1")
     self.assertFalse(brake or precharge)
     self.assertEqual(gas, 0.0)
 
-    # negative accel request still brakes even if coasting flag were published
-    _, _, brake, precharge = self.run_at(40, -0.5, CarControllerParams.INACTIVE_GAS, pitch=-0.5, **{COAST_DOWNHILLS_ACTIVE: b"1"})
+    # Without a fresh coast flag the same downhill request resumes braking.
+    _, _, brake, precharge = self.run_at(40, 0.0, 0.0, pitch=-0.5)
+    self.assertTrue(brake and precharge)
+
+    # A negative command still brakes even if the host publishes the coast flag.
+    _, _, brake, precharge = self.run_at(40, -0.5, CarControllerParams.INACTIVE_GAS, pitch=-0.5, coast_downhills_active=b"1")
     self.assertTrue(brake and precharge)
 
 
