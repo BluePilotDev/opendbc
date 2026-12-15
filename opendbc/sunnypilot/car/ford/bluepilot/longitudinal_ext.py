@@ -23,6 +23,7 @@ from opendbc.sunnypilot.car.ford.bluepilot.values_bp import (FORD_REGEN_MASS_DEF
 # setting: BP7's default when the host doesn't publish it
 BPX_LONG_PARAMS = {
   "disable_BP_long_UI": False,
+  "ford_firmware_long": False,
   "disable_downhill_comp_UI": False,
   "BPLongRegenBlend": False,
 }

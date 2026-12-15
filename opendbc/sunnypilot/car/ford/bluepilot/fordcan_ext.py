@@ -7,15 +7,17 @@ from opendbc.car.ford.fordcan import CanBus
 
 def create_acc_msg(packer, CAN: CanBus, long_active: bool, gas: float, accel: float, stopping: bool,
                    brake_actuate: bool, precharge_actuate: bool, v_ego_kph: float, accel_pred: float = -5.0,
-                   aeb_torque_cut: bool = False):
+                   aeb_torque_cut: bool = False, auto_resume: int = 0):
   """Upstream's ACC command (ACCDATA, 50 Hz) with the pre-charge and deceleration requests set
-  separately, each with its own hysteresis (longitudinal_ext.py), instead of one brake request, and the camera's AEB
-  engine-torque cut (CmbbEngTqMn_B_Rq) passed on, which upstream always sends as 0."""
+  separately, each with its own hysteresis (longitudinal_ext.py), instead of one brake request, the camera's AEB
+  engine-torque cut (CmbbEngTqMn_B_Rq) passed on, and AccAutoResum_D_Rq (0=Off, 1=Pending, 2=Active) for
+  zero-button standstill hold release."""
   values = {
+    "AccAutoResum_D_Rq": auto_resume,                   # Auto-resume request: 0=Off, 1=Pending, 2=Active
     "AccBrkTot_A_Rq": accel,                            # Brake total accel request: [-20|11.9449] m/s^2
     "Cmbb_B_Enbl": 1 if long_active else 0,             # Enabled: 0=No, 1=Yes
     "AccPrpl_A_Rq": gas,                                # Acceleration request: [-5|5.23] m/s^2
-    "AccPrpl_A_Pred": accel_pred,                       # Acceleration request: [-5|5.23] m/s^2
+    "AccPrpl_A_Pred": accel_pred,                       # Predictive acceleration request: [-5|5.23] m/s^2
     "AccResumEnbl_B_Rq": 1 if long_active else 0,
     "AccVeh_V_Trg": v_ego_kph,                          # Target speed: [0|255] km/h
     "AccBrkPrchg_B_Rq": 1 if precharge_actuate else 0,  # Pre-charge brake request: 0=No, 1=Yes

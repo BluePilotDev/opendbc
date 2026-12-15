@@ -10,6 +10,7 @@ from opendbc.bluepilot_lateral.host_types import PscmStatus  # BluePilot
 from opendbc.bluepilot_lateral.core.strategy import limit_status_on_0x417  # BluePilot
 from opendbc.bluepilot_lateral.core.values_ext import firmware_control  # BluePilot
 
+from opendbc.sunnypilot.car.ford.bluepilot.firmware_long import FORD_FLAG_BP_FIRMWARE_LONG, read_acc_feedback  # BluePilot
 from opendbc.sunnypilot.car.ford.mads import MadsCarState
 from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import CarStateExt as BluePilotCarStateExt, can_messages, \
   CLUSTER_MIN_SPEED, CLUSTER_SPEED_HYST_GAP  # BluePilot (bp-full)
@@ -145,6 +146,11 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       ret.accFaulted = ret.accFaulted or cp_cam.vl["ACCDATA"]["CmbbDeny_B_Actl"] == 1
     self.bp_mads_main_off.update_carstate(ret, cp)  # BluePilot (bp-full): TRON main in MADS hides the truck's engage
 
+    # BluePilot (bp-full): feedback for the opt-in ACC controller
+    if self.CP.flags & FORD_FLAG_BP_FIRMWARE_LONG:
+      self.acc_feedback = read_acc_feedback(cp, ret)
+    # End BluePilot
+
     # gear
     if self.CP.transmissionType == TransmissionType.automatic:
       if self.CP.flags & FordFlags.ALT_STEER_ANGLE:  # BluePilot (bp-full): Edge MK2
@@ -216,6 +222,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       pt_messages.append(("TrailerAid_Data2", float('nan')))
     if firmware_control(CP_SP.safetyParam):  # BluePilot: required with firmware control only, as the panda requires it
       pt_messages.append(("BrakeSnData_3", 50))
+    # BluePilot (bp-full): optional delivered brake torque
+    if CP.flags & FORD_FLAG_BP_FIRMWARE_LONG:
+      pt_messages.append(("BrakeSnData_4", float('nan')))
+    # End BluePilot
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CanBus(CP).main),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_messages, CanBus(CP).camera),
