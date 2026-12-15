@@ -163,10 +163,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # safety
     ret.stockFcw = bool(cp_cam.vl["ACCDATA_3"]["FcwVisblWarn_B_Rq"])
     ret.stockAeb = bool(cp_cam.vl["ACCDATA_2"]["CmbbBrkDecel_B_Rq"])
-    # BluePilot: the camera's AEB engine-torque cut (its ACCDATA, 0x186, CmbbEngTqMn_B_Rq). Under openpilot longitudinal
-    # the camera's ACCDATA never reaches the car, so carcontroller.py copies this bit into openpilot's, as the camera
-    # sends it to the PCM; the AEB brake request (ACCDATA_2) reaches the ABS untouched
-    self.stock_aeb_torque_cut = bool(cp_cam.vl["ACCDATA"]["CmbbEngTqMn_B_Rq"])
+    self.stock_aeb_torque_cut = self.bp.camera_aeb_torque_cut(cp_cam)  # BluePilot: forward only a fresh camera request
 
     # button presses
     ret.leftBlinker = cp.vl["Steering_Data_FD1"]["TurnLghtSwtch_D_Stat"] == 1

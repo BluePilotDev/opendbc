@@ -136,7 +136,8 @@ class TestCameraAebTorqueCut(unittest.TestCase):
       for _ in range(10):
         frame += 1
         t = frame * 10_000_000
-        CI.update([(t, [packer.make_can_msg("ACCDATA", can.camera, {"CmbbEngTqMn_B_Rq": bit})])])
+        msgs = [] if bit is None else [packer.make_can_msg("ACCDATA", can.camera, {"CmbbEngTqMn_B_Rq": bit})]
+        CI.update([(t, msgs)])
         _, sends = CI.apply(CC, structs.CarControlSP(), t)
         for addr, dat, bus in sends:
           if addr == 0x186 and bus == can.main:
@@ -144,6 +145,11 @@ class TestCameraAebTorqueCut(unittest.TestCase):
             parser.update([(t, [(addr, dat, bus)])])
             sent.append((bit, parser.vl["ACCDATA"]["CmbbEngTqMn_B_Rq"]))
     return sent
+
+  def test_stale_cut_expires_and_recovers(self):
+    # Ten missing 50 Hz messages. The last fresh request was at 0.20 s.
+    sent = self._sent_bits(CAR.FORD_F_150_MK14, (0, 1, None, None, None, 1))
+    self.assertEqual([out for _, out in sent[10:]], [1] * 10 + [0] * 5 + [1] * 5)
 
   def test_passed_on(self):
     for car in self.CARS:
