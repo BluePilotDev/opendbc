@@ -241,6 +241,20 @@ class TestSetSpeedStepExt(unittest.TestCase):
     # Matching target sends nothing
     self.assertEqual(stepper.update(self._cc(60 * CV.MPH_TO_MS), cs, self.packer, CAN, 4 * ICBM_STEP), [])
 
+  def test_second_frame_requires_a_current_request_in_the_same_direction(self):
+    for first, target, current in ((65, 0, 60), (65, 60, 60), (65, 55, 60), (55, 65, 60), (65, 65, 0), (65, 65, 66)):
+      with self.subTest(first=first, target=target, current=current):
+        stepper = self._make_stepper()
+        cc, cs = self._cc(first * CV.MPH_TO_MS), self._cs(60 * CV.MPH_TO_MS)
+        self.assertEqual(len(stepper.update(cc, cs, self.packer, CAN, 0)), 2)
+        cc, cs = self._cc(target * CV.MPH_TO_MS), self._cs(current * CV.MPH_TO_MS)
+        self.assertEqual(stepper.update(cc, cs, self.packer, CAN, 1), [])
+        # A canceled burst can only restart on the normal schedule.
+        cc, cs = self._cc(55 * CV.MPH_TO_MS), self._cs(60 * CV.MPH_TO_MS)
+        self.assertEqual(stepper.update(cc, cs, self.packer, CAN, 2), [])
+        msgs = stepper.update(cc, cs, self.packer, CAN, ICBM_STEP)
+        self.assertEqual([decode(m)["CcAslButtnSetDecPress"] for m in msgs], [1, 1])
+
   def test_platform_min_set_speed_floor(self):
     # Continental VLE platforms clamp minimum set speed at 20 mph / 33 km/h; F-150 at 15 mph / 25 km/h
     explorer = self._make_stepper(CAR.FORD_EXPLORER_MK6)

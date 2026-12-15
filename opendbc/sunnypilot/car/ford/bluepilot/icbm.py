@@ -182,18 +182,22 @@ class SetSpeedStepExt:
     if not press_allowed(CC, CS):
       self._burster.cancel_burst()
       return []
-    if msgs := self._burster.continue_burst(CS.buttons_stock_values, packer, CAN, frame):
-      return msgs
-    if frame % self.STEP != 0:
-      return []
-
     unit = CV.KPH_TO_MS if CS.cruise_speed_metric else CV.MPH_TO_MS
     if not 0 < CC.hudControl.setSpeed < 250 * CV.KPH_TO_MS:
+      self._burster.cancel_burst()
       return []
     target = max(round(CC.hudControl.setSpeed / unit), self.min_set_speed[CS.cruise_speed_metric])
     current = round(CS.out.cruiseState.speed / unit)
     if current == 0 or target == current:
+      self._burster.cancel_burst()
       return []
 
     signal = "CcAslButtnSetIncPress" if target > current else "CcAslButtnSetDecPress"
+    # The target or displayed speed can change between the two frames of a press.
+    if self._burster.burst_signal is not None and self._burster.burst_signal != signal:
+      self._burster.cancel_burst()
+    if msgs := self._burster.continue_burst(CS.buttons_stock_values, packer, CAN, frame):
+      return msgs
+    if frame % self.STEP != 0:
+      return []
     return self._burster.start_burst(signal, CS.buttons_stock_values, packer, CAN, frame)
