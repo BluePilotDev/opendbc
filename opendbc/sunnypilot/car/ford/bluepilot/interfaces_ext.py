@@ -68,7 +68,6 @@ def apply_ford_ext_params_sp(ret: structs.CarParamsSP, stock_cp: structs.CarPara
   # ICBM: sunnypilot/car/ford/bluepilot/icbm.py. Not on the 16-byte platforms (FordFlags.TRON): their set-speed presses
   # have not been tried on those cars, and the only button presses sent there are upstream's
   ret.intelligentCruiseButtonManagementAvailable = not stock_cp.flags & FordFlags.TRON
-  # Openpilot longitudinal on supported Ford platforms: openpilot keeps its own cruise speed and SetSpeedStepExt steps
-  # the PCM's set speed to match
+  # On these cars openpilot keeps its own cruise speed and steps the PCM to match.
   if stock_cp.openpilotLongitudinalControl and stock_cp.carFingerprint in SET_SPEED_STEP_CARS:
     ret.pcmCruiseSpeed = False
