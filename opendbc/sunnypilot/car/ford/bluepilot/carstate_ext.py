@@ -129,7 +129,7 @@ class CarStateExt:
       ret.vEgoCluster = ret.vEgoRaw * cluster["DISPLAY_SPEED_SCALING"] / 100 + cluster["DISPLAY_SPEED_OFFSET"] * CV.KPH_TO_MS
     ret_sp.speedLimit = self.traffic_sign_speed_limit(cp_cam)
     self.update_buttons(ret, cp)
-    self.car_state_bp = self.hybrid_and_brake_lights(cp, cp_cam)
+    self.car_state_bp = self.hybrid_and_brake_lights(cp)
     self.car_state_bp["parkAid"] = self.park_aid(cp_cam)
     if self.CP.flags & FordFlags.CANFD and cp_cam.ts_nanos["LaneChange_Disp"]["LaneChgStat_D_Dsply"] > 0:
       self.lane_change_disp_stock = dict(cp_cam.vl["LaneChange_Disp"])
@@ -204,20 +204,17 @@ class CarStateExt:
     speed_factor = CV.MPH_TO_MS if v_limit_unit == 2 else CV.KPH_TO_MS if v_limit_unit == 1 else 0
     return v_limit * speed_factor if v_limit not in (0, 255) else 0
 
-  def hybrid_and_brake_lights(self, cp, cp_cam) -> dict:
+  def hybrid_and_brake_lights(self, cp) -> dict:
     """The fields of cereal's CarStateBP."""
     drive = dict(dataAvailable=False, throttleDemandPercent=0.0, throttleThresholdPercent=0.0, powerFlowMode="",
                  powerFlowModeValue=0, engineOnReason="", engineOnReasonValue=0)
     battery = dict(dataAvailable=False, voltHighLimit=0.0, voltLowLimit=0.0, voltActual=0.0, ampsActual=0.0,
                    socMinPerc=0.0, socMaxPerc=0.0, socActual=0.0)
 
-    # brake lights: the body control module's lamp status (BCM_Lamp_Stat_FD1, 0x3C3)
+    # Keep the BCM lamp status. Under openpilot longitudinal the camera's ACC request is blocked.
     lights_on = bool(cp.vl["BCM_Lamp_Stat_FD1"]["StopLghtOn_B_Stat"])
-    if self.CP.openpilotLongitudinalControl and not (self.CP.flags & FordFlags.TRON):  # openpilot longitudinal (non-TRON): camera 0x186 is blocked
-      lights_on = lights_on or cp.vl["DesiredTorqBrk"]["AccBrkActv_B_Actl"] == 1  # ABS actual ACC braking status (DesiredTorqBrk, 0x213)
-    elif not self.CP.openpilotLongitudinalControl:  # stock ACC: camera ACCDATA (0x186) is active on the bus
-      acc = cp_cam.vl["ACCDATA"]
-      lights_on = lights_on or acc["AccBrkPrchg_B_Rq"] == 1 or acc["AccBrkDecel_B_Rq"] == 1
+    if self.CP.openpilotLongitudinalControl:
+      lights_on = lights_on or cp.vl["DesiredTorqBrk"]["AccBrkActv_B_Actl"] == 1
     lights = dict(dataAvailable=True, brakeLightsOn=lights_on)
 
     if self.CP.flags & FORD_FLAG_BP_HEV_CLUSTER_DATA:

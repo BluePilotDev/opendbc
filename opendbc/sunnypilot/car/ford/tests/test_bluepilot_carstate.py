@@ -207,6 +207,30 @@ class TestCanSetSpeedUnit(unittest.TestCase):
     self.assertAlmostEqual(self._set_speed(metric_units=0, ipma_unit=1), 44.704, places=3)  # 100 mph
 
 
+class TestBrakeLightSources(unittest.TestCase):
+  def test_lamp_and_abs_indications(self):
+    for car in (CAR.FORD_F_150_MK14, CAR.FORD_EXPLORER_MK6, CAR.FORD_ESCAPE_MK4):
+      for op_long in (False, True):
+        with self.subTest(car=car, op_long=op_long):
+          fp = gen_empty_fingerprint()
+          fp[0][0x5A] = 8
+          CP = CarInterface.get_params(car, fp, [], op_long, False, False)
+          state = CarState(CP, structs.CarParamsSP())
+          parsers = state.get_can_parsers(CP, structs.CarParamsSP())
+          packer = CANPacker(DBC[car][Bus.pt])
+          pt, cam = parsers[Bus.pt].bus, parsers[Bus.cam].bus
+          state.update(parsers)
+          cases = ((0, 0, 0, 1), (0, 0, 1, 0), (0, 1, 0, 0), (1, 0, 0, 0), (0, 0, 0, 0))
+          for i, (lamp, braking, decel, precharge) in enumerate(cases, 1):
+            frames = [packer.make_can_msg("BCM_Lamp_Stat_FD1", pt, {"StopLghtOn_B_Stat": lamp}),
+                      packer.make_can_msg("DesiredTorqBrk", pt, {"AccBrkActv_B_Actl": braking}),
+                      packer.make_can_msg("ACCDATA", cam, {"AccBrkDecel_B_Rq": decel, "AccBrkPrchg_B_Rq": precharge})]
+            for parser in parsers.values():
+              parser.update([(i * 20_000_000, frames)])
+            state.update(parsers)
+            self.assertEqual(state.bp.car_state_bp["brakeLightStatus"]["brakeLightsOn"], bool(lamp or (op_long and braking)))
+
+
 class TestIpmaDataBurst(unittest.TestCase):
   """BluePilotDev/bluepilot#287: the camera sends IPMA_Data at 1 Hz but can burst it at 11-21 Hz. A parser left to
   learn its rate from a startup burst times it out under 1 s, and CAN validity drops every second after."""
@@ -289,43 +313,6 @@ class TestClusterSpeed(unittest.TestCase):
 
 if __name__ == '__main__':
   unittest.main()
-
-
-class TestBrakeLightSources(unittest.TestCase):
-  def _step(self, car, op_long: bool, bcm_stop=0, abs_actv=0, cam_decel=0, cam_prchg=0):
-    CP = _car_params(car, (0x5A,))
-    CP.openpilotLongitudinalControl = op_long
-    CS = CarState(CP, structs.CarParamsSP())
-    parsers = CS.get_can_parsers(CP, structs.CarParamsSP())
-    packer = CANPacker(DBC[car][Bus.pt])
-    pt, cam = parsers[Bus.pt].bus, parsers[Bus.cam].bus
-    CS.update(parsers)
-    msgs = [
-      packer.make_can_msg("BCM_Lamp_Stat_FD1", pt, {"StopLghtOn_B_Stat": bcm_stop}),
-      packer.make_can_msg("DesiredTorqBrk", pt, {"AccBrkActv_B_Actl": abs_actv}),
-      packer.make_can_msg("ACCDATA", cam, {"AccBrkDecel_B_Rq": cam_decel, "AccBrkPrchg_B_Rq": cam_prchg}),
-    ]
-    for p in parsers.values():
-      p.update([(20_000_000, msgs)])
-    CS.update(parsers)
-    return bool(CS.bp.car_state_bp["brakeLightStatus"]["brakeLightsOn"])
-
-  def test_brake_lights(self):
-    for car in (CAR.FORD_F_150_MK14, CAR.FORD_EXPLORER_MK6, CAR.FORD_ESCAPE_MK4):
-      with self.subTest(car=str(car)):
-        # openpilot longitudinal: brake lights follow ABS + BCM, ignoring blocked camera ACCDATA
-        self.assertFalse(self._step(car, True, cam_decel=1, cam_prchg=1))
-        self.assertTrue(self._step(car, True, abs_actv=1))
-        self.assertTrue(self._step(car, True, bcm_stop=1))
-        # stock ACC: brake lights follow camera ACCDATA
-        self.assertTrue(self._step(car, False, cam_decel=1))
-        self.assertTrue(self._step(car, False, cam_prchg=1))
-        self.assertFalse(self._step(car, False, abs_actv=1))
-
-  def test_tron_openpilot_longitudinal_uses_bcm_only(self):
-    car = CAR.FORD_F_150_MK14_5
-    self.assertFalse(self._step(car, True, cam_decel=1, cam_prchg=1, abs_actv=1))
-    self.assertTrue(self._step(car, True, bcm_stop=1))
 
 
 class TestParkAid(unittest.TestCase):
