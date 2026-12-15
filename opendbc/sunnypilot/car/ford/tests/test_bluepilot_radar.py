@@ -42,6 +42,20 @@ class TestSteerAssistRadar(unittest.TestCase):
     self.radar.update(msg(40.0, v_long=-5.0), self.pts)  # > 2 m/s jump
     self.assertEqual(self.pts[0].trackId, 2)
 
+  def test_estimated_speed_does_not_split_track(self):
+    # F-150 crossing zero and Mach-E just after acquisition. A distance tick can look like a speed jump.
+    for distance, speed, step in ((39.9, -0.1, 0.1), (30.3, 0.0, 0.2)):
+      with self.subTest(distance=distance):
+        radar = SteerAssistRadar()
+        pts = {}
+        radar.update(msg(distance, speed), pts)
+        radar.update(msg(distance + step, 0.0), pts)
+        self.assertEqual(pts[0].trackId, 0)
+        radar.update(msg(distance + step, -0.1), pts)
+        self.assertEqual(pts[0].trackId, 0)
+        radar.update(msg(50.0, 0.0), pts)
+        self.assertEqual((pts[0].trackId, pts[0].vRel), (1, 0.0))
+
   def test_speed_from_distance_when_unreported(self):
     # 0x3D7 resolves 0.1 m, so 1 m/s at 20 Hz alternates one tick and no change.
     CP = CarInterface.get_params("FORD_F_150_MK14", gen_empty_fingerprint(), [], False, False, False)
@@ -56,7 +70,7 @@ class TestSteerAssistRadar(unittest.TestCase):
           point, = ret.points
           self.assertEqual(point.trackId, 0)
           if i in (1, 2, 6, 12):
-            # A single tick is exactly the 2 m/s track threshold. Average over at most six intervals.
+            # A single tick is 2 m/s. Average over at most six intervals.
             self.assertAlmostEqual(point.vRel, direction * (2.0 if i in (1, 12) else 1.0))
 
 
