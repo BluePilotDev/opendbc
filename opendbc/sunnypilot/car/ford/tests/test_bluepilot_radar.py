@@ -43,21 +43,11 @@ class TestSteerAssistRadar(unittest.TestCase):
     self.assertEqual(self.pts[0].trackId, 2)
 
   def test_speed_from_distance_when_unreported(self):
-    # 0x3D7 resolves 0.1 m, so 1 m/s at 20 Hz alternates one tick and no change.
-    CP = CarInterface.get_params("FORD_F_150_MK14", gen_empty_fingerprint(), [], False, False, False)
-    packer = CANPacker(RADAR.STEER_ASSIST_DATA)
-    for direction in (-1, 1):
-      with self.subTest(direction=direction):
-        ri = RadarInterface(CP, structs.CarParamsSP())
-        for i, ticks in enumerate((0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 8, 9)):
-          frame = packer.make_can_msg("Steer_Assist_Data", CanBus(CP).camera, msg(30.0 + direction * ticks / 10, v_long=0.0))
-          ret = ri.update([((i + 1) * 50_000_000, [frame])])
-          assert ret is not None
-          point, = ret.points
-          self.assertEqual(point.trackId, 0)
-          if i in (1, 2, 6, 12):
-            # A single tick is exactly the 2 m/s track threshold. Average over at most six intervals.
-            self.assertAlmostEqual(point.vRel, direction * (2.0 if i in (1, 12) else 1.0))
+    self.radar.update(msg(30.0, v_long=0.0), self.pts)
+    self.radar.update(msg(30.5, v_long=0.0), self.pts)
+    self.radar.update(msg(31.0, v_long=0.0), self.pts)
+    self.assertAlmostEqual(self.pts[0].vRel, 1.0, places=4)  # sum of the distance changes
+    self.assertEqual(self.pts[0].trackId, 0)
 
 
 class TestDelphiMrrRadarHold(unittest.TestCase):

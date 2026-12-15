@@ -14,8 +14,6 @@ from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.values import RADAR
 
 STEER_ASSIST_DATA_ADDR = 0x3d7
-STEER_ASSIST_DATA_DT = 0.05  # s, 20 Hz period of Steer_Assist_Data (0x3D7)
-V_REL_HISTORY_LEN = 6  # samples (0.30 s at 20 Hz) for distance-differentiated relative speed
 
 
 def create_steer_assist_data_parser(CP) -> CANParser:
@@ -25,7 +23,7 @@ def create_steer_assist_data_parser(CP) -> CANParser:
 class SteerAssistRadar:
   def __init__(self):
     self.track_id = 0
-    self.v_rel_history: collections.deque = collections.deque(maxlen=V_REL_HISTORY_LEN)  # recent dRel steps, m (0.30 s window)
+    self.v_rel_history: collections.deque = collections.deque(maxlen=20)
 
   def update(self, msg, pts: dict[int, structs.RadarData.RadarPoint]) -> None:
     d_rel = msg['CmbbObjDistLong_L_Actl']
@@ -40,14 +38,12 @@ class SteerAssistRadar:
       self.v_rel_history.clear()
       self.track_id += 1
 
-    # Both signals have 0.1 resolution. Remove DBC and float32 roundoff before comparing
-    # against the track threshold: one distance tick in 50 ms is exactly 2 m/s.
-    v_rel = round(msg['CmbbObjRelLong_V_Actl'], 1)
+    v_rel = msg['CmbbObjRelLong_V_Actl']
     if not new_track:
-      # no relative speed reported: estimate it from the change in distance normalized by elapsed time (0.05 s/sample)
-      if v_rel == 0.0:
-        self.v_rel_history.append(round(d_rel - pts[0].dRel, 1))
-        v_rel = sum(self.v_rel_history) / (len(self.v_rel_history) * STEER_ASSIST_DATA_DT)  # m/s over the active window
+      # no relative speed reported: estimate it from the change in distance
+      if abs(v_rel) < 1.0e-2:
+        self.v_rel_history.append(d_rel - pts[0].dRel)
+        v_rel = sum(self.v_rel_history)
       else:
         self.v_rel_history.clear()
 
