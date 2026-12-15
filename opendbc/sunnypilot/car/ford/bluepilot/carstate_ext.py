@@ -28,6 +28,8 @@ Button = namedtuple('Button', ['event_type', 'can_addr', 'can_msg', 'values'])
 FORD_FLAG_BP_HEV_CLUSTER_DATA = 8   # Cluster_HEV_Data2 present
 FORD_FLAG_BP_HEV_BATTERY_DATA = 16  # Battery_Traction_1/3/4_FD1 present
 
+CAMERA_ACCDATA_MAX_AGE_FRAMES = 20  # 10 missed 50 Hz messages at 100 Hz
+
 # the dash speed (vEgoCluster) reads 0 below this and moves only by more than the gap (applied by the base interface)
 CLUSTER_MIN_SPEED = CV.KPH_TO_MS * 1.5
 CLUSTER_SPEED_HYST_GAP = CV.KPH_TO_MS / 2.
@@ -114,6 +116,7 @@ class CarStateExt:
     # sustained hold (BluePilotDev/bluepilot#193)
     self.prev_button_signal: dict[str, bool] = {}
     self.cruise_enabled_prev = False
+    self.accdata_186_ts, self.accdata_186_age = 0, CAMERA_ACCDATA_MAX_AGE_FRAMES  # camera 0x186 freshness watchdog
     self.main_cruise_pressed_recently = False
     self.car_state_bp: dict = {}
     self.park_aid_seen: dict[str, tuple[int, int]] = {}  # frame timestamp and age in updates per message
@@ -133,6 +136,14 @@ class CarStateExt:
     self.car_state_bp["parkAid"] = self.park_aid(cp_cam)
     if self.CP.flags & FordFlags.CANFD and cp_cam.ts_nanos["LaneChange_Disp"]["LaneChgStat_D_Dsply"] > 0:
       self.lane_change_disp_stock = dict(cp_cam.vl["LaneChange_Disp"])
+
+  def camera_aeb_torque_cut(self, cp_cam) -> bool:
+    """A missing camera message leaves the last torque-cut request in the parser."""
+    active = bool(cp_cam.vl["ACCDATA"]["CmbbEngTqMn_B_Rq"])  # read first so CANParser registers ACCDATA (0x186)
+    ts = cp_cam.ts_nanos["ACCDATA"]["CmbbEngTqMn_B_Rq"]
+    self.accdata_186_age = 0 if ts != self.accdata_186_ts else self.accdata_186_age + 1
+    self.accdata_186_ts = ts
+    return active and ts != 0 and self.accdata_186_age < CAMERA_ACCDATA_MAX_AGE_FRAMES
 
   def update_buttons(self, ret: structs.CarState, cp) -> None:
     button_events = []

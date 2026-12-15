@@ -33,6 +33,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     CarStateBase.__init__(self, CP, CP_SP)
     MadsCarState.__init__(self, CP, CP_SP)
     CarStateExt.__init__(self, CP, CP_SP)  # BluePilot (bp-full): Edge MK2
+    self.stock_aeb_torque_cut = False  # BluePilot: the camera's AEB engine-torque cut, passed on in openpilot's ACCDATA
     self.bp = BluePilotCarStateExt(CP)  # BluePilot (bp-full)
     self.bp_mads_main_off = MadsMainOffExt(CP)  # BluePilot (bp-full): TRON main ends MADS
     self.steering_tx_blocked = 0  # BluePilot: steering frames the panda refused, counted by CarInterface.update
@@ -162,6 +163,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # safety
     ret.stockFcw = bool(cp_cam.vl["ACCDATA_3"]["FcwVisblWarn_B_Rq"])
     ret.stockAeb = bool(cp_cam.vl["ACCDATA_2"]["CmbbBrkDecel_B_Rq"])
+    self.stock_aeb_torque_cut = self.bp.camera_aeb_torque_cut(cp_cam)  # BluePilot: forward only a fresh camera request
 
     # button presses
     ret.leftBlinker = cp.vl["Steering_Data_FD1"]["TurnLghtSwtch_D_Stat"] == 1
