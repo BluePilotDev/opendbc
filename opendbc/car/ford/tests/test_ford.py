@@ -578,7 +578,8 @@ class TestFordTron(unittest.TestCase):
     for platform in self.TRON_PLATFORMS:
       for alpha_long in (False, True):
         CP = self._get_params(platform, self.CAMERA_16, alpha_long=alpha_long)
-        assert CP.safetyConfigs[-1].safetyParam == FordSafetyFlags.CANFD | FordSafetyFlags.TRON, platform
+        hs2 = platform in (CAR.FORD_BRONCO_SPORT_MK1_5, CAR.FORD_MAVERICK_MK1_5, CAR.FORD_MUSTANG_MK7, CAR.FORD_MUSTANG_MACH_E_MK1_5)
+        assert CP.safetyConfigs[-1].safetyParam == FordSafetyFlags.CANFD | FordSafetyFlags.TRON | (0x200 if hs2 else 0), platform
         assert not CP.dashcamOnly
         assert not CP.openpilotLongitudinalControl
         assert not CP.alphaLongitudinalAvailable
@@ -682,3 +683,99 @@ class TestFordTron(unittest.TestCase):
         now_nanos += int(DT_CTRL * 1e9)
     assert addrs_sent == {0x83, 0x3ca, 0x3d6}
     assert addrs_sent_canfd == addrs_sent | {0x18a, 0x3d8}
+
+  def test_tron_cancel_transport(self):
+    from opendbc.can import CANPacker
+    for platform in self.TRON_PLATFORMS:
+      with self.subTest(platform=platform):
+        ci = self._get_interface(platform, self.CAMERA_16)
+        packer = CANPacker(DBC[platform][Bus.pt])
+        frames = [packer.make_can_msg("EngBrakeData", 0, {"CcStat_D_Actl": 5}),
+                  packer.make_can_msg("ACCDATA_3", 2, {"AccMemEnbl_B_RqDrv": 1})]
+        for ts in (10_000_000, 20_000_000):
+          ci.update([(ts, frames)])
+        cc = CarControl(cruiseControl=CarControl.CruiseControl(cancel=True)).as_reader()
+        _, sent = ci.apply(cc, CarControlSP(), ts)
+        cmds = [(addr, bus) for addr, _, bus in sent if addr in (0x83, 0x3E0)]
+        if platform in (CAR.FORD_BRONCO_SPORT_MK1_5, CAR.FORD_MAVERICK_MK1_5, CAR.FORD_MUSTANG_MK7, CAR.FORD_MUSTANG_MACH_E_MK1_5):
+          self.assertEqual(cmds, [(0x3E0, 2)])
+        else:
+          self.assertCountEqual(cmds, [(0x83, 0), (0x83, 2)])
+
+  def test_tron_acc_cancel_and_mads_main_off(self):
+    # stock-long TRON cancel sends 0x3E0 (0x81F=0) on bus 2 and restores 0x81F=1/2 once PCM drops, passing panda safety;
+    # MadsMainOffExt on HS2-SCCM (Maverick) uses 0x3E0 cancel + synthetic lkas instead of dead 0x083 CcButtnOffPress
+    from opendbc.can import CANPacker
+    from opendbc.car import structs
+    CI = self._get_interface(CAR.FORD_MAVERICK_MK1_5, self.CAMERA_16)
+    packer = CANPacker(DBC[CAR.FORD_MAVERICK_MK1_5][Bus.pt])
+    safety = libsafety_py.libsafety
+    self.assertEqual(0, safety.set_safety_hooks(CI.CP.safetyConfigs[-1].safetyModel.raw, CI.CP.safetyConfigs[-1].safetyParam))
+    safety.init_tests()
+
+    def step(cruise, main_btn=0, adaptive=True, iacc=False, cancel=False, mads=False, nanos=0):
+      frames = [
+        packer.make_can_msg("EngBrakeData", 0, {"CcStat_D_Actl": cruise}),
+        packer.make_can_msg("Cluster_Info1_FD1", 0, {"AccEnbl_B_RqDrv": 1}),
+        packer.make_can_msg("Steering_Data_FD1", 0, {"CcButtnOnOffPress": main_btn}),
+        packer.make_can_msg("ACCDATA_3", 2, {"AccMemEnbl_B_RqDrv": int(adaptive), "IaccLamp_D_Rq": int(iacc)}),
+      ]
+      CS, _ = CI.update([(nanos, frames)])
+      CC = CarControl(cruiseControl=CarControl.CruiseControl(cancel=cancel)).as_reader()
+      CC_SP = CarControlSP()
+      CC_SP.mads.enabled = mads
+      _, sent = CI.apply(CC, CC_SP, nanos)
+      return CS, sent
+
+    # warm up parsers and verify nonAdaptive tracks ACCDATA_3.AccMemEnbl_B_RqDrv
+    for i in range(2):
+      CS, _ = step(3, adaptive=False, nanos=i)
+    self.assertTrue(CS.cruiseState.nonAdaptive)
+    for i in range(2, 4):
+      CS, _ = step(5, adaptive=True, iacc=True, nanos=i)
+    self.assertFalse(CS.cruiseState.nonAdaptive)
+
+    # stock-long CC.cruiseControl.cancel sends 0x81F=0 then restores 0x81F=2 (IACC), all passing safety
+    safety.set_controls_allowed(False)
+    safety.set_cruise_engaged_prev(True)
+    sent_off = []
+    for i in range(10):
+      _, s = step(5, adaptive=True, iacc=True, cancel=True, nanos=10 + i)
+      sent_off += s
+    off_3e0 = [(dat, bus) for addr, dat, bus in sent_off if addr == 0x3E0]
+    self.assertEqual([(dat[:4].hex(), bus) for dat, bus in off_3e0], [("081f0000", 2)] * 2)
+    for addr, dat, bus in sent_off:
+      self.assertTrue(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)), (hex(addr), dat, bus))
+
+    safety.set_cruise_engaged_prev(False)
+    sent_on = []
+    for i in range(40):
+      _, s = step(3, adaptive=True, iacc=True, cancel=False, nanos=30 + i)
+      sent_on += s
+    on_3e0 = [(dat, bus) for addr, dat, bus in sent_on if addr == 0x3E0]
+    self.assertEqual([(dat[:4].hex(), bus) for dat, bus in on_3e0], [("081f0002", 2)] * 4)
+    for addr, dat, bus in sent_on:
+      self.assertTrue(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)), (hex(addr), dat, bus))
+
+    # MadsMainOffExt on Maverick (HS2-SCCM): press main in MADS standby -> PCM engages -> 0x3E0 cancels -> lkas ends MADS
+    for i in range(3):
+      step(3, mads=True, nanos=100 + i)
+    for i in range(3):
+      step(3, main_btn=1, mads=True, nanos=110 + i)
+    safety.set_cruise_engaged_prev(True)
+    for i in range(3):
+      CS, s = step(5, main_btn=1, mads=True, nanos=120 + i)
+      self.assertFalse(CS.cruiseState.enabled)
+      self.assertFalse(any(addr == 0x3E0 for addr, _, _ in s))
+    sent_mads_cancel = []
+    for i in range(5):
+      CS, s = step(5, main_btn=0, mads=True, nanos=130 + i)
+      self.assertFalse(CS.cruiseState.enabled)
+      sent_mads_cancel += s
+    self.assertTrue(any(addr == 0x3E0 for addr, _, _ in sent_mads_cancel))
+    self.assertFalse(any(addr == 0x083 for addr, _, _ in sent_mads_cancel))
+    for addr, dat, bus in sent_mads_cancel:
+      self.assertTrue(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)), (hex(addr), dat, bus))
+    safety.set_cruise_engaged_prev(False)
+    CS, _ = step(3, main_btn=0, mads=True, nanos=140)
+    self.assertTrue(any(ev.type == structs.CarState.ButtonEvent.Type.lkas and ev.pressed for ev in CS.buttonEvents))

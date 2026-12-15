@@ -1,3 +1,4 @@
+# Ford #105 adds HS2 cruise cancellation to the existing Ford car, state, safety and test hooks.
 # BluePilot: the upstream files bp-opendbc may change (#47). Every file that exists on master and
 # differs from it in a PR's merge result must be listed here, with the reason; anything else fails
 # the bluepilot-hooks check. Prefer moving code under opendbc/bluepilot_lateral/ to adding a line.
