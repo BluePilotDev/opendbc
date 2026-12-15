@@ -10,6 +10,8 @@
 // read and reset by panda's firmware
 extern bool ignition_can;
 extern uint32_t ignition_can_cnt;
+// BluePilot: read by panda's firmware, set by ignition_can_hook on a car whose CAN ignition alone decides ignition
+extern bool ignition_can_only;
 void ignition_can_reset(void);
 void ignition_can_hook(const CANPacket_t *msg);
 
@@ -18,6 +20,8 @@ void ignition_can_hook(const CANPacket_t *msg);
 
 bool ignition_can = false;
 uint32_t ignition_can_cnt = 0U;
+// set once a car is seen whose CAN ignition alone decides ignition, the harness line is then ignored
+bool ignition_can_only = false;
 
 // previous message counter per ignition message, IGNITION_NO_COUNTER if none was seen yet
 static uint8_t prev_counter_rivian = IGNITION_NO_COUNTER;
@@ -99,6 +103,16 @@ void ignition_can_hook(const CANPacket_t *msg) {
       ignition_can_cnt = 0U;
     }
     prev_counter_psa[msg->bus] = counter;
+  }
+
+  // BluePilot: Ford exception, the 2026 F-150 sends a 16-byte frame with the DBC payload in bytes 0-7
+  if (msg_matches(msg, 0x3B3U, 0U, 16U)) {
+    // BodyInfo_3_FD1->Ignition_Status (1=Off, 2=Accessory, 4=Run, 8=Start)
+    uint8_t ignition_status = msg->data[0] >> 4U;
+    ignition_can = (ignition_status == 4U) || (ignition_status == 8U);
+    ignition_can_cnt = 0U;
+    // the harness line stays high for 180 s after Ignition_Status goes Off on this truck
+    ignition_can_only = true;
   }
 }
 

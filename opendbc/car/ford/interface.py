@@ -10,8 +10,10 @@ from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.radar_interface import RadarInterface
 from opendbc.car.ford.values import CarControllerParams, DBC, Ecu, FordFlags, RADAR, FordSafetyFlags
 from opendbc.car.interfaces import CarInterfaceBase
+from opendbc.sunnypilot.car.ford.bluepilot.interfaces_ext import apply_ford_ext_params, apply_ford_ext_params_sp
 
 TransmissionType = structs.CarParams.TransmissionType
+
 
 # BluePilot: pandad returns each frame the panda refused on its bus plus this, and each frame it put on the bus on its bus
 # plus the other (selfdrive/pandad/panda.h; the panda pushes both into its one receive queue, board/drivers/can_common.h
@@ -81,17 +83,28 @@ class CarInterface(CarInterfaceBase):
       cfgs.insert(0, get_safety_config(structs.CarParams.SafetyModel.noOutput))
     ret.safetyConfigs = cfgs
 
-    ret.alphaLongitudinalAvailable = ret.radarUnavailable
-    if alpha_long or not ret.radarUnavailable:
+    # ACC stays stock on TRON platforms
+    ret.alphaLongitudinalAvailable = ret.radarUnavailable and not ret.flags & FordFlags.TRON
+    if (alpha_long and ret.alphaLongitudinalAvailable) or not ret.radarUnavailable:
       ret.safetyConfigs[-1].safetyParam |= FordSafetyFlags.LONG_CONTROL.value
       ret.openpilotLongitudinalControl = True
 
     if ret.flags & FordFlags.CANFD:
       ret.safetyConfigs[-1].safetyParam |= FordSafetyFlags.CANFD.value
 
-      # TRON (SecOC) platforms are not supported
-      # LateralMotionControl2, ACCDATA are 16 bytes on these platforms
-      if len(fingerprint[CAN.camera]):
+      # LateralMotionControl2, ACCDATA are 16 bytes on TRON platforms
+      if ret.flags & FordFlags.TRON:
+        ret.dashcamOnly = is_release
+        if fingerprint[CAN.camera].get(0x3d6) == 16:
+          ret.safetyConfigs[-1].safetyParam |= FordSafetyFlags.TRON.value
+        # BluePilot: "not docs": the docs and the vehicle list (sunnypilot/car/platform_list.py) describe the car with its
+        # 16-byte camera, and their empty fingerprint is no camera at all, so it alone doesn't make the platform dashcam
+        # only. A car's own start is never docs. End BluePilot
+        elif not docs:
+          carlog.error('dashcamOnly: expected 16 byte messages from the camera')
+          ret.dashcamOnly = True
+      # Other platforms with these cameras are not supported
+      elif len(fingerprint[CAN.camera]):
         if fingerprint[CAN.camera].get(0x3d6) != 8 or fingerprint[CAN.camera].get(0x186) != 8:
           carlog.error('dashcamOnly: SecOC is unsupported')
           ret.dashcamOnly = True
@@ -128,4 +141,13 @@ class CarInterface(CarInterfaceBase):
 
     ret.autoResumeSng = ret.minEnableSpeed == -1.
     ret.centerToFront = ret.wheelbase * 0.44
+
+    # BluePilot: the alpha toggle decides openpilot longitudinal vs stock ACC on every Ford but the 16-byte (TRON) platforms
+    apply_ford_ext_params(ret, alpha_long, fingerprint)
+    return ret
+
+  @staticmethod
+  def _get_params_sp(stock_cp: structs.CarParams, ret: structs.CarParamsSP, candidate, fingerprint: dict[int, dict[int, int]],
+                     car_fw: list[structs.CarParams.CarFw], alpha_long: bool, is_release_sp: bool, docs: bool) -> structs.CarParamsSP:
+    apply_ford_ext_params_sp(ret, stock_cp)  # BluePilot (bp-full): every Ford but the 16-byte (TRON) platforms ICBM-available
     return ret

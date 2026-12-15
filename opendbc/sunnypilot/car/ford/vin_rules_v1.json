@@ -1,0 +1,70 @@
+{
+  "schema": 1,
+  "revision": 1,
+  "vds_groups": {
+    "f150": ["F1C", "F1E", "W1C", "W1E", "X1C", "X1E", "W1R", "W1P", "W1S", "W1T", "W1B", "W3L", "W5L", "W7L"],
+    "mach_e": ["K1R", "K1S", "K2S", "K3R", "K3S", "K4S"]
+  },
+  "pos8_groups": {
+    "f150_electric": ["L", "V", "K", "S", "7", "M", "U"]
+  },
+  "platforms": {
+    "FORD_BRONCO_SPORT_MK1": {
+      "wmis": ["3FM"],
+      "vds": ["CR9"],
+      "model_years": ["M", "N", "P", "R"]
+    },
+    "FORD_EDGE_MK2": {
+      "wmis": ["2FM"],
+      "vds": ["PK4"],
+      "model_years": ["N"]
+    },
+    "FORD_ESCAPE_MK4": {
+      "wmis": ["1FM"],
+      "vds": ["CU0", "CU9"],
+      "model_years": ["L", "M", "N"]
+    },
+    "FORD_ESCAPE_MK4_5": {
+      "wmis": ["1FM"],
+      "vds": ["CU0", "CU9"],
+      "model_years": ["P", "R"]
+    },
+    "FORD_EXPLORER_MK6": {
+      "wmis": ["1FM", "5LM"],
+      "vds": ["5K7", "5K8", "5J7", "SK7", "SK8", "YJ8", "YJ9", "5J9", "5J6"],
+      "model_years": ["L", "M", "N", "P", "R"]
+    },
+    "FORD_EXPEDITION_MK4": {
+      "wmis": ["1FM"],
+      "vds": ["JU1", "JU2", "JK1"],
+      "model_years": ["N", "P", "R"]
+    },
+    "FORD_F_150_MK14": {
+      "wmis": ["1FT"],
+      "vds": ["@f150"],
+      "model_years": ["M", "N", "P"],
+      "pos8_not_in": ["@f150_electric"]
+    },
+    "FORD_F_150_LIGHTNING_MK1": {
+      "wmis": ["1FT"],
+      "vds": ["@f150"],
+      "model_years": ["N", "P", "R", "S"],
+      "pos8_in": ["@f150_electric"]
+    },
+    "FORD_MAVERICK_MK1": {
+      "wmis": ["3FT"],
+      "vds": ["TW8"],
+      "model_years": ["N", "P", "R"]
+    },
+    "FORD_MUSTANG_MACH_E_MK1": {
+      "wmis": ["3FM"],
+      "vds": ["@mach_e"],
+      "model_years": ["M", "N", "P", "R"]
+    },
+    "FORD_RANGER_MK2": {
+      "wmis": ["1FT"],
+      "vds": ["ER4"],
+      "model_years": ["R"]
+    }
+  }
+}
