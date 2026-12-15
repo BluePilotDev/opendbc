@@ -36,10 +36,12 @@ class TestSteerAssistRadar(unittest.TestCase):
     self.assertEqual(self.pts[0].trackId, 1)  # a new object is a new track
 
   def test_jump_is_new_track(self):
-    self.radar.update(msg(30.0), self.pts)
-    self.radar.update(msg(40.0), self.pts)  # > 5 m jump
+    self.radar.update(msg(30.3, -2.4), self.pts)
+    self.radar.update(msg(35.3, -4.4), self.pts)  # exactly 5 m and 2 m/s
+    self.assertEqual(self.pts[0].trackId, 0)
+    self.radar.update(msg(40.4, -4.4), self.pts)  # 5.1 m jump
     self.assertEqual(self.pts[0].trackId, 1)
-    self.radar.update(msg(40.0, v_long=-5.0), self.pts)  # > 2 m/s jump
+    self.radar.update(msg(40.4, -2.3), self.pts)  # 2.1 m/s jump
     self.assertEqual(self.pts[0].trackId, 2)
 
   def test_estimated_speed_does_not_split_track(self):

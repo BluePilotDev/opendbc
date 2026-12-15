@@ -36,7 +36,8 @@ class SteerAssistRadar:
 
     # A distance tick at 20 Hz can move the estimate by 2 m/s. Use only camera readings to identify a new object.
     v_rel = round(msg['CmbbObjRelLong_V_Actl'], 1)
-    new_track = 0 not in pts or abs(self.last_camera_speed - v_rel) > 2 or abs(pts[0].dRel - d_rel) > 5
+    d_step = round(d_rel - pts[0].dRel, 1) if 0 in pts else 0.0
+    new_track = 0 not in pts or abs(round(v_rel - self.last_camera_speed, 1)) > 2 or abs(d_step) > 5
     self.last_camera_speed = v_rel
     if new_track:
       pts[0] = structs.RadarData.RadarPoint(trackId=self.track_id)
@@ -45,7 +46,7 @@ class SteerAssistRadar:
     if new_track or v_rel != 0.0:
       self.v_rel_history.clear()
     else:
-      self.v_rel_history.append(round(d_rel - pts[0].dRel, 1))
+      self.v_rel_history.append(d_step)
       v_rel = sum(self.v_rel_history) / (len(self.v_rel_history) * STEER_ASSIST_DATA_DT)
 
     pts[0].dRel = d_rel  # from front of car
