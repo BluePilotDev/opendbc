@@ -146,8 +146,8 @@ static void ford_lka_hold(bool lat_active) {
   }
 }
 
-// BluePilot: the trailer-light relay, the F-150 Lightning's trailer side view on the turn signal (CAN FD, not the 16-byte
-// Fords). The camera side of the harness is told a trailer light is plugged in (TrailerInfo_FD1 0x443,
+// BluePilot: the trailer-light relay, a Ford's trailer side view on the turn signal (any CAN FD Ford, not the 16-byte
+// Fords; driven on an F-150 Lightning). The camera side of the harness is told a trailer light is plugged in (TrailerInfo_FD1 0x443,
 // TrlrLampCnnct_B_Actl) with a 0.9 m trailer (APIM_Request_Signals_1_FD1 0x227, Btt_L_Actl2), what the truck itself
 // reports with a light plugged in, so it shows its own trailer side view while the stalk is held. Nothing is invented:
 // openpilot may send only the car's own frame of each, fresh, either unchanged or with that one field changed, and

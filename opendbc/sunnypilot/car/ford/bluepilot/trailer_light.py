@@ -1,4 +1,4 @@
-"""BluePilot (bp-full): the trailer-light relay, the F-150 Lightning's trailer side view on the turn signal.
+"""BluePilot (bp-full): the trailer-light relay: a Ford's trailer side view on the turn signal.
 
 The camera side of the harness is told a trailer light is plugged in, so the truck shows its own trailer side view
 while the stalk is held, as it does with a real light. It gets the car's own frames with one field changed:
@@ -17,10 +17,14 @@ restart, and turning it off stops the relay at once.
 
 Nothing is sent when the car already says a light is plugged in, and its own trailer length (a SYNC trailer profile)
 is left as it is.
+
+Any CAN FD Ford can turn it on, for a factory Trailer Side View or one enabled with FORScan; it was driven on an
+F-150 Lightning. The 16-byte Fords (TRON) and the CAN Fords are left out: their frames are another layout, and the
+panda's RX checks on these frames would stop openpilot engaging there.
 """
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanData
-from opendbc.car.ford.values import CAR, FordFlags
+from opendbc.car.ford.values import FordFlags
 from opendbc.sunnypilot.car.ford.bluepilot.published import published_bool
 
 GearShifter = structs.CarState.GearShifter
@@ -36,7 +40,6 @@ TRAILER_LIGHT_PARAMS: dict[str, bool] = {
 STARTUP_PARAMS = {"BPTrailerLightSideView": False}
 
 # the trucks it has been driven on
-SUPPORTED_CARS = (CAR.FORD_F_150_LIGHTNING_MK1,)
 
 TRAILER_INFO = 0x443   # TrailerInfo_FD1
 APIM_REQUEST_1 = 0x227  # APIM_Request_Signals_1_FD1
@@ -56,10 +59,8 @@ END_GEARS = (GearShifter.park, GearShifter.reverse)
 
 
 def apply_trailer_light_safety_param(CP, params_dict: dict) -> None:
-  """Called from setup_interfaces at car init: the safety bit, on a supported truck with the setting on."""
+  """Called from setup_interfaces at car init: the safety bit, on a CAN FD Ford (not TRON) with the setting on."""
   if CP.brand != "ford" or not CP.flags & FordFlags.CANFD or CP.flags & FordFlags.TRON:
-    return
-  if CP.carFingerprint not in SUPPORTED_CARS:
     return
   if all(params_dict.get(key, default) in (True, 1, b"1", "1") for key, default in STARTUP_PARAMS.items()):
     CP.safetyConfigs[-1].safetyParam |= FORD_SAFETY_BP_TRAILER_LIGHT

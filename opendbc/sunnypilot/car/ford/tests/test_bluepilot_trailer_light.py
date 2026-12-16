@@ -91,11 +91,19 @@ class TestStartupBit(unittest.TestCase):
     for on in (None, False, 0, b"0", "0", b""):
       self.assertFalse(self.bit({} if on is None else {"BPTrailerLightSideView": on}))
 
-  def test_only_the_lightning(self):
+  def test_every_can_fd_ford(self):
     on = {"BPTrailerLightSideView": True}
-    self.assertFalse(self.bit(on, car=CAR.FORD_F_150_MK14))
-    self.assertFalse(self.bit(on, car=CAR.FORD_MUSTANG_MACH_E_MK1))
-    self.assertFalse(self.bit(on, flags=0))
+    for car in CAR:
+      with self.subTest(car=car):
+        flags = int(car.config.flags)
+        expected = bool(flags & FordFlags.CANFD) and not flags & FordFlags.TRON
+        self.assertEqual(self.bit(on, flags=flags, car=car), expected)
+    self.assertTrue(self.bit(on, flags=int(CAR.FORD_F_150_MK14.config.flags), car=CAR.FORD_F_150_MK14))
+    self.assertTrue(self.bit(on, flags=int(CAR.FORD_RANGER_MK2.config.flags), car=CAR.FORD_RANGER_MK2))
+
+  def test_not_other_layouts(self):
+    on = {"BPTrailerLightSideView": True}
+    self.assertFalse(self.bit(on, flags=0, car=CAR.FORD_EXPLORER_MK6))
     self.assertFalse(self.bit(on, flags=CANFD | int(FordFlags.TRON)))
     self.assertFalse(self.bit(on, brand="toyota"))
 
