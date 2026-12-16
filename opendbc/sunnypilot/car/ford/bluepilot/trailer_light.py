@@ -22,6 +22,11 @@ length taken away while a light stays connected turns blind-spot monitoring off 
 0000007a), so with the real light still in, it is off from the session's end until the light is unplugged. Only a
 light plugged in, or reconnecting, during a session does this; one plugged in while parked doesn't (route 00000075).
 
+openpilot reads a lane as clear from the blind-spot detection alone, and detection reads clear while the truck has
+blind-spot monitoring off ("Trailer_Tow_Off": on the known limit above, or on a Ford that takes the light differently).
+So with the bit set, a side whose monitoring status isn't On reads as occupied, which holds lane changes toward it, and
+carStateBP says monitoring is off for the driver's alert (blind_spot_off, carstate_ext.py).
+
 Any CAN FD Ford can turn it on, for a factory Trailer Side View or one enabled with FORScan; it was driven on an
 F-150 Lightning. The 16-byte Fords (TRON) and the CAN Fords are left out: their frames are another layout, and the
 panda's RX checks on these frames would stop openpilot engaging there.
@@ -44,6 +49,11 @@ TRAILER_LIGHT_PARAMS: dict[str, bool] = {
 STARTUP_PARAMS = {"BPTrailerLightSideView": False}
 
 # the trucks it has been driven on
+
+# blind-spot monitoring status (SodLeft_D_Stat / SodRight_D_Stat): only On watches the lane; the truck sends
+# Trailer_Tow_Off (1) when it takes a trailer as too short or removed while moving
+SOD_ON = 2
+BLIND_SPOT_STATUS = (("Side_Detect_L_Stat", "SodLeft_D_Stat"), ("Side_Detect_R_Stat", "SodRight_D_Stat"))
 
 TRAILER_INFO = 0x443   # TrailerInfo_FD1
 APIM_REQUEST_1 = 0x227  # APIM_Request_Signals_1_FD1
@@ -72,6 +82,13 @@ def apply_trailer_light_safety_param(CP, params_dict: dict) -> None:
 
 def trailer_light_on(CP) -> bool:
   return any(sc.safetyParam & FORD_SAFETY_BP_TRAILER_LIGHT for sc in CP.safetyConfigs)
+
+
+def blind_spot_off(cp_bsm) -> tuple[bool, bool]:
+  """(left, right): the truck's blind-spot monitoring isn't On for that side. Nothing before the side's first frame
+  (the parser's 0 would read Off); the truck reports On from its first frame (routes 0000006a to 0000007a)."""
+  left, right = (cp_bsm.ts_nanos[msg][sig] > 0 and cp_bsm.vl[msg][sig] != SOD_ON for msg, sig in BLIND_SPOT_STATUS)
+  return left, right
 
 
 def with_light(info: bytes) -> bytes:

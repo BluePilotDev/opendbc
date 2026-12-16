@@ -412,5 +412,92 @@ class TestClosedLoopWithPanda(unittest.TestCase):
     self.assertGreater(lit_ticks, 30_000)  # the drives do light it (about half the time), so a pass means something
 
 
+class TestBlindSpotGuard(unittest.TestCase):
+  """tonesto7 on ford-op/opendbc#133: openpilot reads a lane as clear from the detection alone, which reads clear while
+  the truck has blind-spot monitoring off. With the bit set, a side that isn't On reads as occupied, so openpilot holds
+  lane changes toward it, and carStateBP says so for the driver's alert."""
+  OFF, ON = 1, 2  # SodLeft_D_Stat / SodRight_D_Stat: Trailer_Tow_Off, On
+
+  def harness(self, bit=True, car=CAR.FORD_F_150_LIGHTNING_MK1, publish=True):
+    from opendbc.car import Bus
+    from opendbc.can import CANPacker
+    from opendbc.car.ford.carstate import CarState
+    from opendbc.car.ford.interface import CarInterface
+    from opendbc.car.ford.values import DBC
+    from opendbc.sunnypilot.car.ford.tests.test_bluepilot_carstate import _car_params
+    CP = _car_params(car, (0x5A, 0x3A6, 0x3A7))  # an automatic with blind-spot monitoring
+    apply_trailer_light_safety_param(CP, {"BPTrailerLightSideView": bit})  # at car init, before the interface (get_car)
+    CI = CarInterface(CP, structs.CarParamsSP())
+    CS = CI.CS
+    assert isinstance(CS, CarState)
+    CS.bp.publish_blind_spot_off = publish
+    packer = CANPacker(DBC[car][Bus.pt])
+    cam = CI.can_parsers[Bus.cam].bus
+    state = {"t": 0}
+
+    def update(left=None, right=None):
+      """left/right: (status, detection), or None to send nothing for that side."""
+      msgs = []
+      for side, name, prefix in ((left, "Side_Detect_L_Stat", "Left"), (right, "Side_Detect_R_Stat", "Right")):
+        if side is not None:
+          msgs.append(packer.make_can_msg(name, cam, {f"Sod{prefix}_D_Stat": side[0], f"SodDetct{prefix}_D_Stat": side[1]}))
+      ret = None
+      for _ in range(2):  # the parser learns a message read for the first time on the next frame
+        state["t"] += 10_000_000
+        ret, _ = CI.update([(state["t"], msgs)])
+      return ret, CS.bp.car_state_bp
+    return update
+
+  def test_monitoring_off_reads_occupied(self):
+    update = self.harness()
+    ret, bp = update(left=(self.OFF, 0), right=(self.ON, 0))
+    self.assertEqual((ret.leftBlindspot, ret.rightBlindspot), (True, False))
+    self.assertTrue(bp["blindSpotMonitoringOff"])
+    ret, bp = update(left=(self.ON, 0), right=(self.OFF, 0))
+    self.assertEqual((ret.leftBlindspot, ret.rightBlindspot), (False, True))
+    self.assertTrue(bp["blindSpotMonitoringOff"])
+
+  def test_every_status_but_on(self):
+    for status in (0, 1, 3, 4, 5, 6, 7):  # Off, Trailer_Tow_Off, Disabled, Invalid, NotUsed
+      with self.subTest(status=status):
+        ret, bp = self.harness()(left=(status, 0), right=(status, 0))
+        self.assertEqual((ret.leftBlindspot, ret.rightBlindspot), (True, True))
+        self.assertTrue(bp["blindSpotMonitoringOff"])
+
+  def test_monitoring_on_reads_detection(self):
+    update = self.harness()
+    ret, bp = update(left=(self.ON, 0), right=(self.ON, 0))
+    self.assertEqual((ret.leftBlindspot, ret.rightBlindspot), (False, False))
+    self.assertFalse(bp["blindSpotMonitoringOff"])
+    ret, _ = update(left=(self.ON, 1), right=(self.ON, 0))  # Alert_On: a vehicle in the left blind spot
+    self.assertEqual((ret.leftBlindspot, ret.rightBlindspot), (True, False))
+
+  def test_nothing_before_the_first_frame(self):
+    ret, bp = self.harness()()
+    self.assertEqual((ret.leftBlindspot, ret.rightBlindspot), (False, False))
+    self.assertFalse(bp["blindSpotMonitoringOff"])
+
+  def test_without_the_bit_unchanged(self):
+    ret, bp = self.harness(bit=False)(left=(self.OFF, 0), right=(self.OFF, 0))
+    self.assertEqual((ret.leftBlindspot, ret.rightBlindspot), (False, False))  # upstream: detection only
+    self.assertNotIn("blindSpotMonitoringOff", bp)
+
+  def test_held_back_until_the_host_asks(self):
+    # a host whose cereal lacks the field can't publish it; the lane still reads occupied
+    ret, bp = self.harness(publish=False)(left=(self.OFF, 0), right=(self.ON, 0))
+    self.assertTrue(ret.leftBlindspot)
+    self.assertNotIn("blindSpotMonitoringOff", bp)
+
+  def test_every_can_fd_ford(self):
+    for car in CAR:
+      flags = int(car.config.flags)
+      if not flags & CANFD or flags & int(FordFlags.TRON):
+        continue
+      with self.subTest(car=car):
+        ret, bp = self.harness(car=car)(left=(self.OFF, 0), right=(self.ON, 0))
+        self.assertEqual((ret.leftBlindspot, ret.rightBlindspot), (True, False))
+        self.assertTrue(bp["blindSpotMonitoringOff"])
+
+
 if __name__ == "__main__":
   unittest.main()
