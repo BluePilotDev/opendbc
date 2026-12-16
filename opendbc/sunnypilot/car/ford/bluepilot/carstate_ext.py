@@ -120,6 +120,9 @@ class CarStateExt:
     self.car_state_bp: dict = {}
     self.park_aid_seen: dict[str, tuple[int, int]] = {}  # frame timestamp and age in updates per message
     self.lane_change_disp_stock: dict | None = None  # the camera's last 0x4D6 frame, once one has arrived
+    # The host sets this once its cereal has CarStateBP.illumination. Until then the field stays out of car_state_bp:
+    # a host without it fails to publish carStateBP on a key it doesn't know (this repo's pin can move ahead of the host).
+    self.publish_illumination = False
     if _canfd_automatic(CP):
       self.canfd_shifter_values = CANDefine(DBC[CP.carFingerprint][Bus.pt]).dv["Gear_Shift_by_Wire_FD1"]["TrnRng_D_RqGsm"]
 
@@ -133,7 +136,8 @@ class CarStateExt:
     self.update_buttons(ret, cp)
     self.car_state_bp = self.hybrid_and_brake_lights(cp, cp_cam)
     self.car_state_bp["parkAid"] = self.park_aid(cp_cam)
-    self.car_state_bp["illumination"] = self.illumination(cp)
+    if self.publish_illumination:
+      self.car_state_bp["illumination"] = self.illumination(cp)
     if self.CP.flags & FordFlags.CANFD and cp_cam.ts_nanos["LaneChange_Disp"]["LaneChgStat_D_Dsply"] > 0:
       self.lane_change_disp_stock = dict(cp_cam.vl["LaneChange_Disp"])
 

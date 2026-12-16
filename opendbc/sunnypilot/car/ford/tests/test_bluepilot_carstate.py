@@ -357,8 +357,9 @@ class TestParkAid(unittest.TestCase):
 
 class TestIllumination(unittest.TestCase):
   """BodyInfo_3_FD1's interior lighting level, which the comma's screen follows at night."""
-  def _state(self, car):
+  def _state(self, car, requested=True):
     CP, state = _car_state(car, (0x5A,))
+    state.bp.publish_illumination = requested
     parsers = state.get_can_parsers(CP, structs.CarParamsSP())
     return state, parsers, CANPacker(DBC[car][Bus.pt])
 
@@ -367,6 +368,15 @@ class TestIllumination(unittest.TestCase):
       parser.update([(now, frames)])
     state.update(parsers)
     return state.bp.car_state_bp["illumination"]
+
+  def test_left_out_until_the_host_asks(self):
+    state, parsers, packer = self._state(CAR.FORD_F_150_MK14, requested=False)
+    frame = packer.make_can_msg("BodyInfo_3_FD1", parsers[Bus.pt].bus, {"Dimming_Lvl": 4, "Day_Night_Status": 2, "Litval": 0})
+    for now in (10_000_000, 20_000_000):
+      for parser in parsers.values():
+        parser.update([(now, [frame])])
+      state.update(parsers)
+    self.assertNotIn("illumination", state.bp.car_state_bp)
 
   def test_unavailable_before_the_message_arrives(self):
     state, parsers, _ = self._state(CAR.FORD_F_150_MK14)
