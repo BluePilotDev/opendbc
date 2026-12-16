@@ -17,7 +17,10 @@ restart, and turning it off stops the relay at once.
 
 Nothing is sent when the car already says a light is plugged in, and its own trailer length (a SYNC trailer profile)
 is left as it is. A real light plugged in during a session replaces the copied light, and the copied length stays until
-the session ends, so the camera side never sees the length go while the truck moves.
+the session ends, so the camera side never sees the length go while the truck moves (route 0000007a). Known limit: the
+length taken away while a light stays connected turns blind-spot monitoring off even at a stop (routes 00000074 and
+0000007a), so with the real light still in, it is off from the session's end until the light is unplugged. Only a
+light plugged in, or reconnecting, during a session does this; one plugged in while parked doesn't (route 00000075).
 
 Any CAN FD Ford can turn it on, for a factory Trailer Side View or one enabled with FORScan; it was driven on an
 F-150 Lightning. The 16-byte Fords (TRON) and the CAN Fords are left out: their frames are another layout, and the
@@ -147,8 +150,9 @@ class TrailerLight:
         self.session = False
 
     # a real light plugged in during a session: its own frames reach the camera side, and the 0.9 m length stays until
-    # the session ends. The length taken away under a connected light while moving turned blind-spot monitoring off
-    # until the truck was parked (route 00000074); a real light with no length of its own didn't (route 00000075)
+    # the session ends. The length taken away under a connected light turns blind-spot monitoring off until the light is
+    # unplugged (routes 00000074 and 0000007a), so this keeps it on while the truck moves; a real light with no length
+    # of its own is fine (route 00000075)
     keep_length = APIM_REQUEST_1 in self.sent
     sends: list[CanData] = []
     if self.session and enabled and (light_ok or keep_length):
