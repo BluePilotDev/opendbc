@@ -9,12 +9,14 @@ Your verdict decides whether the job merges the PR on green: only "Do not merge"
 - the safety code's own tests, coverage and mutation runs (`safety`, `bluepilot-safety`)
 - the car tests, lint and type checks (`./test.sh (Linux)`)
 
-Use only these commands, with the commit IDs and files given under "Inputs":
-- `git diff BASE UPSTREAM -- FILE`: what upstream changed
-- `git diff BASE INTEGRATION -- FILE`: what BluePilot changed
-- `git log --oneline BASE..UPSTREAM -- FILE` and `git log --oneline BASE..INTEGRATION -- FILE`: which commits did it
-- `git show COMMIT:FILE`: a file at a commit, when you need surrounding context (`git show INTEGRATION:.github/bluepilot-hooks.txt` gives the hook list and each hook's reason)
-- with RESOLVED: `git diff INTEGRATION RESOLVED -- FILE` (what the resolve does to BluePilot's file) and `git diff UPSTREAM RESOLVED -- FILE` (what it does to upstream's)
+You have no tools: everything you get is below, after "Inputs". The commit IDs there name the sides, and the hook list at INTEGRATION gives each hook's reason. Then, under "Files", each file to review has its own section, and each part of it is in a fenced block:
+- "Upstream's diff, BASE..UPSTREAM": what upstream changed
+- "Upstream's commits": the commits that did it
+- "BluePilot's diff, BASE..INTEGRATION": what BluePilot changed
+- "BluePilot's commits": the commits that did it
+- with RESOLVED, "The resolve against BluePilot, INTEGRATION..RESOLVED": what the resolve does to BluePilot's file. Lines it adds that are not in BluePilot's diff should be upstream's change coming in.
+
+A block that ends with "[truncated, N more lines]" was cut there: say which part you reviewed. A file listed under "Files not shown: too large for the prompt" was not given to you at all: give it a ⚠️ row saying it could not be read, and never call it independent.
 
 Write the comment in Markdown, in exactly this shape:
 
@@ -37,4 +39,4 @@ Write the comment in Markdown, in exactly this shape:
    - Keep each cell to about 15 words and on one line: no line breaks, and write `\|` for a literal pipe. Leave out commit titles and line distances unless they decide the verdict.
 3. Nothing else: no headings, no greeting, no sign-off, no signature, no summary of these instructions.
 
-Style: plain and short, conclusion first, American spelling, no "we", "our" or "us". Name code by file, function, struct or field. If a diff is too large to read fully, say which part you reviewed.
+Style: plain and short, conclusion first, American spelling, no "we", "our" or "us". Name code by file, function, struct or field. If a diff was truncated, say which part you reviewed.

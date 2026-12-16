@@ -27,6 +27,7 @@ GOOD, LOOK, STOP = "✅ Good to merge", "⚠️ Needs a look:", "❌ Do not merg
 REQUEST = "@bluepilot-sync review"
 HOLD, CONFLICT = "sync-hold", "sync-conflict"
 MARK = "<!-- sync-review"
+DIFF_LINES, PROMPT_BYTES = 600, 300_000  # the review prompt: lines per diff, bytes in all
 
 
 class Git:
@@ -124,6 +125,11 @@ def review_inputs(git: Git, integration: str, up: str, resolved: str = "") -> di
           "resolved": resolved, "conflicts": conflicts, "overlap": both, "files": sorted(set(conflicts) | set(both))}
 
 
+def fence(*texts: str) -> str:
+  """A code fence longer than any run of backticks in the texts, so none of them can close it."""
+  return "`" * max(3, 1 + max((len(run) for t in texts for run in re.findall("`+", t)), default=0))
+
+
 def count(n: int) -> str:
   return "1 file" if n == 1 else f"{n} files"
 
@@ -169,7 +175,7 @@ def pr_body(s: Summary) -> str:
            "# fix the conflicted files, keeping the BluePilot hooks listed in .github/bluepilot-hooks.txt, git add them, then:",
            "git commit", f"git push origin {RESOLVE}  # then open a PR from it into {INTEGRATION}", "```"]
   more = [f"…and {s.total - len(s.commits)} more"] if s.total > len(s.commits) else []
-  fence = "`" * max(3, 1 + max((len(run) for c in s.commits for run in re.findall("`+", c)), default=0))  # outgrows any backticks in them
+  f = fence(*s.commits)
   return "\n".join([
     f"❌ **Merge commit only: never squash or rebase, and don't delete `{MIRROR}`.** The head is `{MIRROR}` itself; a squash or "
     + f"rebase leaves upstream's commits out of `{INTEGRATION}` and the job reopens this PR every night.",
@@ -179,7 +185,7 @@ def pr_body(s: Summary) -> str:
     "", "| | Check | Result |", "|---|---|---|", *rows,
     *how,
     # in a code block: GitHub acts on neither "Fixes #N" nor @mentions in upstream's subjects there
-    "", "### Upstream commits", f"{fence}text", *s.commits, *more, fence,
+    "", "### Upstream commits", f"{f}text", *s.commits, *more, f,
     *(["", "### Conflicts", *[f"- {c}" for c in s.conflicts]] if s.conflicts else []),
     *(["", "### Files both sides changed", *[f"- {f}" for f in s.overlap]] if s.overlap else []),
     "",
@@ -404,19 +410,55 @@ def request() -> int:
   return 0
 
 
-def review_prompt(path: str) -> str:
-  """The review's prompt: the prompt file and the inputs the sync step handed over (REVIEW)."""
+def capped(text: str) -> str:
+  lines = text.splitlines()
+  return "\n".join(lines[:DIFF_LINES] + ([f"[truncated, {len(lines) - DIFF_LINES} more lines]"] if len(lines) > DIFF_LINES else []))
+
+
+def block(title: str, lang: str, text: str) -> list[str]:
+  f = fence(text)
+  return [title, f"{f}{lang}", text or "(empty)", f, ""]
+
+
+def review_prompt(path: str, git: Git | None = None) -> str:
+  """The review's whole prompt: the prompt file, the inputs the sync step handed over (REVIEW), and per file the diffs and logs
+  the model would otherwise fetch itself. The review job gives the model no tools, so nothing in the runner is in its reach."""
+  git = git or Git(".")
   r = json.loads(os.environ["REVIEW"])
   # the prompt's INTEGRATION is the BluePilot side the review reads (r["bluepilot"]: for a resolve, the bp-opendbc commit it was
   # built on); r["integration"] is bp-opendbc's tip, which post() writes into the review's marker
-  lines = [Path(path).read_text(), "", "## Inputs", f"- BASE: {r['base']}", f"- UPSTREAM: {r['up']}", f"- INTEGRATION: {r['bluepilot']}"]
-  if r["resolved"]:
-    lines.append(f"- RESOLVED: {r['resolved']} (this PR is a resolve: review the resolved result)")
+  base, up, bp, resolved = r["base"], r["up"], r["bluepilot"], r["resolved"]
+  diff = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"]
+  log = ["log", "--oneline", "--no-decorate", "--no-color"]
+  lines = [Path(path).read_text(), "", "## Inputs", f"- BASE: {base}", f"- UPSTREAM: {up}", f"- INTEGRATION: {bp}"]
+  if resolved:
+    lines.append(f"- RESOLVED: {resolved} (this PR is a resolve: review the resolved result)")
   if r["ahead"]:
     lines.append(f"- `{INTEGRATION}` is {r['ahead']} commits past INTEGRATION, the commit this resolve was built on. Those commits "
                  + "are not part of this review: never report a change they made as a BluePilot change the resolve lost.")
   lines += [f"- Files that conflict in the plain merge: {', '.join(r['conflicts']) or 'none'}",
-            "- Files to review:", *[f"  - {f}" for f in r["files"] or ["none"]], ""]
+            f"- Files to review: {', '.join(r['files']) or 'none'}", ""]
+  hook_list = f"{bp}:.github/bluepilot-hooks.txt"
+  hooks = git("show", hook_list) if git.ok("cat-file", "-e", hook_list) else ""
+  lines += ["", "## The hook list at INTEGRATION", "", *block("`.github/bluepilot-hooks.txt`:", "text", hooks), "## Files", ""]
+  size, dropped = len("\n".join(lines).encode()), []
+  for f in r["files"]:
+    section = [f"#### `{f}`", "",
+               *block("Upstream's diff, BASE..UPSTREAM:", "diff", capped(git(*diff, base, up, "--", f))),
+               *block("Upstream's commits:", "text", capped(git(*log, f"{base}..{up}", "--", f))),
+               *block("BluePilot's diff, BASE..INTEGRATION:", "diff", capped(git(*diff, base, bp, "--", f))),
+               *block("BluePilot's commits:", "text", capped(git(*log, f"{base}..{bp}", "--", f)))]
+    if resolved:
+      section += block("The resolve against BluePilot, INTEGRATION..RESOLVED:", "diff", capped(git(*diff, bp, resolved, "--", f)))
+    n = len("\n".join(section).encode()) + 1
+    if dropped or size + n > PROMPT_BYTES:  # files keep their order: the rest goes once one doesn't fit
+      dropped.append(f)
+      continue
+    lines += section
+    size += n
+  if dropped:
+    lines += ["### Files not shown: too large for the prompt (say in the table that you could not read them)",
+              *[f"- `{f}`" for f in dropped], ""]
   return "\n".join(lines)
 
 

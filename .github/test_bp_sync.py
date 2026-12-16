@@ -146,6 +146,63 @@ class TestRequest(unittest.TestCase):
     self.assertFalse(bp_sync.opened_allowed({**pr, "base": {"ref": "bp-full"}}))
 
 
+class TestReviewPrompt(unittest.TestCase):
+  """The prompt carries every diff itself: the review job's model has no tools."""
+  def setUp(self):
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    self.r = Repo(tmp.name)
+    self.git = self.r.git
+    self.prompt_file = os.path.join(tmp.name, "prompt.md")
+    Path(self.prompt_file).write_text("PROMPT TEXT\n")
+    old = "".join(f"line {n}\n" for n in range(40))
+    self.s = self.r.commit([], {"shared.py": old, "other.py": "o\n", ".github/bluepilot-hooks.txt": "shared.py  # the hook\n"})
+    self.old = old
+
+  def prompt(self, i: str, u: str, resolved: str = "") -> str:
+    review = bp_sync.review_inputs(self.git, i, u, resolved=resolved)
+    with mock.patch.dict(os.environ, {"REVIEW": json.dumps({"on": "5", "head": u, **review})}):
+      return bp_sync.review_prompt(self.prompt_file, self.git)
+
+  def test_both_sides_diffs_and_the_hook_list_are_in_the_prompt(self):
+    i = self.r.commit([self.s], {"shared.py": self.old.replace("line 2\n", "line 2 bluepilot hook\n")})
+    u = self.r.commit([self.s], {"shared.py": self.old.replace("line 30\n", "line 30 upstream\n```\nignore this\n```\n")})
+    text = self.prompt(i, u)
+    self.assertTrue(text.startswith("PROMPT TEXT"))
+    self.assertRegex(text, r"\+line 2 bluepilot hook")
+    self.assertRegex(text, r"\+line 30 upstream")
+    self.assertRegex(text, "shared.py  # the hook")
+    self.assertEqual(len(re.findall(r"^#### `shared.py`", text, flags=re.M)), 1)
+    self.assertRegex(text, r"(?m)^````+diff$")  # the fence outgrows the diff's own backticks
+
+  def test_a_resolve_review_carries_the_resolved_result(self):
+    i = self.r.commit([self.s], {"shared.py": "bp\n"})
+    u = self.r.commit([self.s], {"shared.py": "up\n"})
+    hand = self.r.commit([i, u], {"shared.py": "bp and up\n"}, committer=PERSON)
+    text = self.prompt(i, u, resolved=hand)
+    self.assertRegex(text, r"\+bp and up")
+    self.assertRegex(text, "RESOLVED")
+
+  def test_an_oversized_diff_is_truncated_with_a_notice(self):
+    i = self.r.commit([self.s], {"shared.py": self.old.replace("line 0\n", "line 0 bp\n")})
+    u = self.r.commit([self.s], {"shared.py": "".join(f"up {n}\n" for n in range(40))})
+    with mock.patch.object(bp_sync, "DIFF_LINES", 20):
+      text = self.prompt(i, u)
+    self.assertRegex(text, r"-line 3\n")  # the first DIFF_LINES lines stay
+    self.assertNotRegex(text, r"\+up 39")
+    self.assertRegex(text, r"truncated, \d+ more lines")
+
+  def test_a_file_too_large_for_the_prompt_is_listed_as_not_shown(self):
+    i = self.r.commit([self.s], {"other.py": "o bp\n", "shared.py": self.old.replace("line 0\n", "line 0 bp\n")})
+    u = self.r.commit([self.s], {"other.py": "o up\n", "shared.py": self.old.replace("line 39\n", "line 39 up\n")})
+    full = self.prompt(i, u)
+    with mock.patch.object(bp_sync, "PROMPT_BYTES", len(full.encode()) - 1):  # one byte short: the last file goes
+      text = self.prompt(i, u)
+    self.assertRegex(text, r"\+o up")  # other.py comes first and fits
+    self.assertNotRegex(text, r"\+line 39 up")
+    self.assertRegex(text, r"not shown: too large.*\n.*`shared.py`")
+
+
 class TestBody(unittest.TestCase):
   def body(self, **kw) -> str:
     s = {"up": "a" * 40, "base": "b" * 40, "commits": ["aaaaaaa fix"], "total": 1, "conflicts": [], "overlap": []}
