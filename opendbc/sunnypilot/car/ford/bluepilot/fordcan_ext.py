@@ -26,7 +26,7 @@ def create_acc_msg(packer, CAN: CanBus, long_active: bool, gas: float, accel: fl
 def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw_alert: bool, standstill: bool,
                       hud_control, stock_values: dict, hands_free: bool, show_distance_bars: bool):
   """Upstream's ACC/FCW/TJA cluster status (ACCDATA_3) as BP7 sends it: BlueCruise display (Tja_D_Stat 7)
-  when hands_free, Standby rather than Off while moving with main off, FCW audio as well as the visible
+  when hands_free, the camera's own status while openpilot is not steering, FCW audio as well as the visible
   alert, and the camera's TJA warning and text cleared (BP7's driver-monitoring path, which set them,
   never runs)."""
   if enabled:
@@ -38,17 +38,8 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
       status = 7  # BlueCruise UI in the cluster
     else:
       status = 2  # Active
-  elif main_on:
-    if hud_control.leftLaneDepart:
-      status = 5  # ActiveWarningLeft
-    elif hud_control.rightLaneDepart:
-      status = 6  # ActiveWarningRight
-    else:
-      status = 1  # Standby
-  elif standstill:
-    status = 0  # Off
   else:
-    status = 1  # Standby
+    status = stock_values["Tja_D_Stat"]
 
   values = {s: stock_values[s] for s in [
     "HaDsply_No_Cs",
@@ -81,6 +72,8 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
     "TjaWarn_D_Rq": 0,      # TJA warning: cleared, not the camera's
     "TjaMsgTxt_D_Dsply": 0, # TJA text: cleared, not the camera's
   })
+  if not enabled:
+    values.update({s: stock_values[s] for s in ("TjaWarn_D_Rq", "TjaMsgTxt_D_Dsply")})
 
   if CP.openpilotLongitudinalControl:
     values.update({
@@ -100,7 +93,7 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
   return packer.make_can_msg("ACCDATA_3", CAN.main, values)
 
 
-def create_lkas_ui_msg(packer, CAN: CanBus, steer_alert: bool, hud_control, stock_values: dict):
+def create_lkas_ui_msg(packer, CAN: CanBus, steer_alert: bool, hud_control, stock_values: dict, lat_active: bool = True):
   """Upstream's IPMA/LKAS cluster status (IPMA_Data) as BP7 sends it: each lane line on its own
   (departure, visible, else Suppress), whether or not openpilot is engaged.
 
@@ -135,4 +128,7 @@ def create_lkas_ui_msg(packer, CAN: CanBus, steer_alert: bool, hud_control, stoc
     "LaActvStats_D_Dsply": left + right,        # LKAS status (lane lines) [0|31]
     "LaHandsOff_D_Dsply": 1 if steer_alert else 0,  # 0=HandsOn, 1=Level1 (w/o chime)
   })
+  if not lat_active:
+    # the panda blocks the camera's IPMA_Data: repeat its status so the cluster follows the LKA button
+    values.update({s: stock_values[s] for s in ("LaActvStats_D_Dsply", "LaHandsOff_D_Dsply")})
   return packer.make_can_msg("IPMA_Data", CAN.main, values)
