@@ -56,7 +56,7 @@ class CarController(CarControllerBase):
     self.anti_overshoot_curvature_last = 0
     self.accel = 0.0
     self.gas = 0.0
-    self.bp_brake_actuate = False  # BluePilot (bp-full): for carStateBP.longitudinal
+    self.bp_brake_actuate = False  # BluePilot (bp-full): for the braking indicator
     self.brake_request = False
     self.main_on_last = False
     self.lkas_enabled_last = False
@@ -195,7 +195,7 @@ class CarController(CarControllerBase):
 
       self.accel = accel
       self.gas = gas
-      self.bp_brake_actuate = bool(brake_actuate)  # BluePilot (bp-full): remembered for the onroad braking indicator
+      self.bp_brake_actuate = bool(brake_actuate)  # BluePilot (bp-full): for the braking indicator
 
     ### ui ###
     # BluePilot (bp-full): BP7's cluster display replaces upstream's UI block (sunnypilot/car/ford/bluepilot/hud_ext.py)
