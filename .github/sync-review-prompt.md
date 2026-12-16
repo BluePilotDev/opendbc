@@ -9,14 +9,12 @@ Your verdict decides whether the job merges the PR on green: only "Do not merge"
 - the safety code's own tests, coverage and mutation runs (`safety`, `bluepilot-safety`)
 - the car tests, lint and type checks (`./test.sh (Linux)`)
 
-You have no tools: everything you get is below, after "Inputs". The commit IDs there name the sides, and the hook list at INTEGRATION gives each hook's reason. Then, under "Files", each file to review has its own section, and each part of it is in a fenced block:
-- "Upstream's diff, BASE..UPSTREAM": what upstream changed
-- "Upstream's commits": the commits that did it
-- "BluePilot's diff, BASE..INTEGRATION": what BluePilot changed
-- "BluePilot's commits": the commits that did it
-- with RESOLVED, "The resolve against BluePilot, INTEGRATION..RESOLVED": what the resolve does to BluePilot's file. Lines it adds that are not in BluePilot's diff should be upstream's change coming in.
+You have no tools: everything you can read is in this prompt. The inputs name the markers each block starts and ends with. "The hook list" gives the hook list at INTEGRATION with each hook's reason. Under "Files", each file to review has these blocks:
+- upstream's change (`git diff BASE UPSTREAM`) and its commits (`BASE..UPSTREAM`): what upstream changed
+- BluePilot's change (`git diff BASE INTEGRATION`) and its commits (`BASE..INTEGRATION`): what BluePilot changed
+- with RESOLVED, the resolve against BluePilot (`git diff INTEGRATION RESOLVED`): what the resolve does to BluePilot's file. A BluePilot line that this diff removes and upstream's change doesn't explain is a lost BluePilot hook.
 
-A block that ends with "[truncated, N more lines]" was cut there: say which part you reviewed. A file listed under "Files not shown: too large for the prompt" was not given to you at all: give it a ⚠️ row saying it could not be read, and never call it independent.
+The library submodule shows as commit ids (`Subproject commit ...`). A block that ends with "truncated" is cut short: say which part you reviewed. A file under "Not shown: too large" was left out: say in its row that you could not read it. Either way the job treats your review as incomplete and it cannot clear the merge on its own, so say plainly what you could not check.
 
 Write the comment in Markdown, in exactly this shape:
 

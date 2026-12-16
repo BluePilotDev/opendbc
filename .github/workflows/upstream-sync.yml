@@ -12,7 +12,8 @@
 # shares a runner with the App's write token:
 #   sync   - App token: the mirror, the branches, the PRs; or the checks on a review request. Never runs the model.
 #   review - the review token only, no App token: bp_sync.py puts every diff in the prompt, and the model gets no tools at
-#            all, so it can read nothing on the runner (the token included); it writes the review text to an artifact.
+#            all, so it can read nothing on the runner (the token included). It writes the review text and whether its
+#            prompt was cut (a truncated diff or a file left out: such a review can't clear a merge) to an artifact.
 #   finish - App token, a fresh checkout the model never touched: posts that text as a comment, merges on green.
 name: upstream sync
 
@@ -94,31 +95,38 @@ jobs:
         filter: blob:none
         sparse-checkout: .github
         persist-credentials: false
-    # the diffs are read here, in a step without the review token
-    - name: Build the prompt
+    # the whole input is built here, before the token is in the environment: the diffs and commits of each file, capped in
+    # size (the blobless checkout fetches the file contents it needs). review.json says whether a cap cut anything.
+    - name: Build the review prompt
       env:
         REVIEW: ${{ needs.sync.outputs.review }}
-      run: python3 .github/bp_sync.py review-prompt .github/sync-review-prompt.md > "$RUNNER_TEMP/prompt.md"
+      run: |
+        mkdir -p "$RUNNER_TEMP/review"
+        python3 .github/bp_sync.py review-prompt .github/sync-review-prompt.md "$RUNNER_TEMP/review/review.json" > "$RUNNER_TEMP/prompt.md"
     - name: Review
       env:
         CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       run: |
         set -euo pipefail
+        [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || { echo "::error::CLAUDE_CODE_OAUTH_TOKEN is not set"; exit 1; }
         npm install -g --silent @anthropic-ai/claude-code
-        # no tools (--tools "") and no MCP servers: one answer from the prompt alone. The prompt goes on stdin (it can be
-        # 300 KB, past what an argument may hold).
-        claude -p --tools "" --strict-mcp-config --max-turns 1 < "$RUNNER_TEMP/prompt.md" > "$RUNNER_TEMP/review.md"
-        [ -s "$RUNNER_TEMP/review.md" ] || { echo "::error::the review came back empty"; exit 1; }
-        # the comment is public: a review that echoes the token by any route never leaves this runner
-        if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || grep -qF "$CLAUDE_CODE_OAUTH_TOKEN" "$RUNNER_TEMP/review.md"; then
-          rm -f "$RUNNER_TEMP/review.md"
-          echo "::error::the review holds the review token (or the token is unset); nothing is posted"
+        # no tools at all (--tools "" is "none") and no MCP servers: the model reads only the prompt, so nothing can reach the
+        # token in this process's environment. The prompt goes in on stdin: it can be larger than an argument may be.
+        claude -p --strict-mcp-config --max-turns 2 --tools "" < "$RUNNER_TEMP/prompt.md" > "$RUNNER_TEMP/review/review.md"
+        [ -s "$RUNNER_TEMP/review/review.md" ] || { echo "::error::the review came back empty"; exit 1; }
+        # the text leaves this job and gets posted: never with the review token in it
+        if grep -qF "$CLAUDE_CODE_OAUTH_TOKEN" "$RUNNER_TEMP/review/review.md"; then
+          rm -f "$RUNNER_TEMP/review/review.md"
+          echo "::error::the review holds the review token; not posting it"
           exit 1
         fi
+    # review.md and review.json together: post reads the flag next to the text (a missing flag counts as incomplete)
     - uses: actions/upload-artifact@v7
       with:
         name: review
-        path: ${{ runner.temp }}/review.md
+        path: |
+          ${{ runner.temp }}/review/review.md
+          ${{ runner.temp }}/review/review.json
 
   finish:
     needs: [sync, review]
