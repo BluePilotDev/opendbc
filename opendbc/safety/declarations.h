@@ -368,6 +368,24 @@ typedef struct {
   bool ford_lc_held;             // openpilot asked to steer, or the module reported 2 or 3, since its last idle report
   uint8_t ford_lka_hold_frames;  // camera frames still held after openpilot's own frame or an active request
 
+  // BluePilot: the trailer-light relay, see modes/ford.h ford_trlr_tx_443
+  uint8_t ford_trlr_info[8];      // the car's last TrailerInfo_FD1 (0x443) on bus 0
+  uint8_t ford_trlr_len[8];       // the car's last APIM_Request_Signals_1_FD1 (0x227) on bus 0
+  uint32_t ford_trlr_info_ts;     // when each arrived
+  uint32_t ford_trlr_len_ts;
+  bool ford_trlr_info_seen;
+  bool ford_trlr_len_seen;
+  uint8_t ford_turn_stalk;        // TurnLghtSwtch_D_Stat: 1 left, 2 right
+  uint32_t ford_turn_stalk_ts;
+  uint32_t ford_turn_start_ts;    // when the stalk last left neutral
+  uint8_t ford_gear;              // TrnRng_D_RqGsm
+  uint32_t ford_gear_ts;
+  bool ford_gear_seen;
+  bool ford_trlr_info_held;       // a lit 0x443 copy was sent this signal: the car's own is held from bus 2 (ford_fwd_hook)
+  bool ford_trlr_len_held;        // the same for a short-length 0x227 copy
+  uint32_t ford_trlr_info_tx_ts;  // the last of each
+  uint32_t ford_trlr_len_tx_ts;
+
   // BluePilot: the BluePilot lateral library's state, in both copies (bluepilot_lateral/safety/ford_state.h)
   FordBpSafetyState bp;
 } SafetyState;
@@ -441,6 +459,8 @@ typedef struct {
 
   // BluePilot: the module's lane-centering status is read on this car (modes/ford.h ford_fwd_hook)
   bool ford_lka_fwd_available;
+  // BluePilot: the trailer-light relay is on (BluePilot's bit FORD_PARAM_BP_TRAILER_LIGHT, modes/ford.h)
+  bool ford_trailer_light;
 } SafetySetup;
 
 typedef struct {

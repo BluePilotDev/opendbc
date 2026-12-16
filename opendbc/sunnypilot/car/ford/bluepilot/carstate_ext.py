@@ -17,7 +17,9 @@ from collections import namedtuple
 from opendbc.can import CANDefine
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.values import CAR, DBC, FordFlags
+from opendbc.sunnypilot.car.ford.bluepilot.trailer_light import TrailerLightFrames
 from opendbc.sunnypilot.car.ford.bluepilot.gps_ext import NAV_MESSAGES as GPS_NAV_MESSAGES, car_state_bp_gps
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -120,6 +122,7 @@ class CarStateExt:
     self.car_state_bp: dict = {}
     self.park_aid_seen: dict[str, tuple[int, int]] = {}  # frame timestamp and age in updates per message
     self.lane_change_disp_stock: dict | None = None  # the camera's last 0x4D6 frame, once one has arrived
+    self.trailer_light = TrailerLightFrames(CP, CanBus(CP).main)  # the car's own 0x443 and 0x227 (trailer_light.py)
     if _canfd_automatic(CP):
       self.canfd_shifter_values = CANDefine(DBC[CP.carFingerprint][Bus.pt]).dv["Gear_Shift_by_Wire_FD1"]["TrnRng_D_RqGsm"]
 
