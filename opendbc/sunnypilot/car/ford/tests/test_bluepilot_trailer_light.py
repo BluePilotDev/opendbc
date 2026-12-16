@@ -17,7 +17,7 @@ from opendbc.sunnypilot.car.ford.bluepilot.trailer_light import (APIM_REQUEST_1,
 
 GearShifter = structs.CarState.GearShifter
 CAN = NS(main=0, camera=2)
-# the car's own frames, no light plugged in (Lightning, 2025 logs): 0x443 in drive, 0x227 with no trailer length
+# the car's own frames, no light plugged in (logged on an F-150 Lightning): 0x443 in drive, 0x227 with no trailer length
 INFO = bytes.fromhex("000010fffc000000")
 INFO_PARK = bytes.fromhex("000000fffc000000")  # byte 2 follows the gear
 LEN = bytes.fromhex("0000fc008000fc40")

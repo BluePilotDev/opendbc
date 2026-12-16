@@ -21,7 +21,7 @@ FORD_SAFETY_BP_TRAILER_LIGHT = 0x2000
 MSG_TrailerInfo_FD1 = 0x443
 MSG_APIM_Request_1 = 0x227
 
-# logged on a 2024 F-150 Lightning: no light plugged in, no trailer length (Btt_L_Actl2 126)
+# logged on an F-150 Lightning: no light plugged in, no trailer length (Btt_L_Actl2 126)
 INFO = bytes.fromhex("00 00 10 ff fc 00 00 00")
 LEN = bytes.fromhex("00 00 fc 00 80 00 fc 40")
 LEN_09 = bytes.fromhex("00 00 fc 00 80 00 12 40")  # a SYNC trailer profile's 0.9 m (the car's own)
