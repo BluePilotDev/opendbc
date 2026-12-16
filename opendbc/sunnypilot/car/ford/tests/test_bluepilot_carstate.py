@@ -337,3 +337,36 @@ class TestParkAid(unittest.TestCase):
     self.assertFalse(aid["dataAvailable"])
     self.assertEqual((aid["rearZones"], aid["rearStatus"]), ([0] * 4, 0))
     self.assertTrue(self.update(self.rear)["dataAvailable"])
+
+
+class TestEspActive(unittest.TestCase):
+  """ABS or stability-control braking on DesiredTorqBrk (0x213) sets espActive, as the steering module drops lane
+  centering on either: on a CAN car, a CAN FD truck and a 16-byte (TRON) truck, with frames packed from its own DBC."""
+  CARS = (CAR.FORD_EXPLORER_MK6, CAR.FORD_F_150_MK14, CAR.FORD_F_150_MK14_5)
+
+  def _esp_active(self, car, abs_actv, stab_actv):
+    CP, CS = _car_state(car)
+    parsers = CS.get_can_parsers(CP, structs.CarParamsSP())
+    packer = CANPacker(DBC[car][Bus.pt])
+    frame = packer.make_can_msg("DesiredTorqBrk", parsers[Bus.pt].bus, {"AbsActv_B_Actl": abs_actv, "StabCtlBrkActv_B_Actl": stab_actv})
+    CS.update(parsers)  # the parsers register the messages the car state reads on its first update
+    parsers[Bus.pt].update([(20_000_000, [frame])])
+    ret, _ = CS.update(parsers)
+    return frame, ret.espActive
+
+  def test_either_flag_sets_esp_active(self):
+    for car in self.CARS:
+      for abs_actv, stab_actv in ((0, 0), (1, 0), (0, 1), (1, 1)):
+        with self.subTest(car=str(car), abs_actv=abs_actv, stab_actv=stab_actv):
+          _, esp_active = self._esp_active(car, abs_actv, stab_actv)
+          self.assertEqual(esp_active, bool(abs_actv or stab_actv))
+
+  def test_flags_sit_where_the_firmware_reads_them(self):
+    # AbsActv_B_Actl at byte 5 bit 5 and StabCtlBrkActv_B_Actl at byte 2 bit 7; the TRON frame is 16 bytes, signals in 0-7
+    for car in self.CARS:
+      with self.subTest(car=str(car)):
+        (_, dat_abs, _), _ = self._esp_active(car, 1, 0)
+        (_, dat_stab, _), _ = self._esp_active(car, 0, 1)
+        self.assertEqual(len(dat_abs), 16 if car == CAR.FORD_F_150_MK14_5 else 8)
+        self.assertEqual(dat_abs[5], 0x20)
+        self.assertEqual(dat_stab[2], 0x80)
