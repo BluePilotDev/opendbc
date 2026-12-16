@@ -28,6 +28,8 @@ Button = namedtuple('Button', ['event_type', 'can_addr', 'can_msg', 'values'])
 FORD_FLAG_BP_HEV_CLUSTER_DATA = 8   # Cluster_HEV_Data2 present
 FORD_FLAG_BP_HEV_BATTERY_DATA = 16  # Battery_Traction_1/3/4_FD1 present
 
+THERMAL_PACK_MAX_C = 100.0  # BattTrac_Te_Actl above this is the sensor's Unknown/Fault code, not a temperature
+
 # the dash speed (vEgoCluster) reads 0 below this and moves only by more than the gap (applied by the base interface)
 CLUSTER_MIN_SPEED = CV.KPH_TO_MS * 1.5
 CLUSTER_SPEED_HYST_GAP = CV.KPH_TO_MS / 2.
@@ -209,7 +211,8 @@ class CarStateExt:
     drive = dict(dataAvailable=False, throttleDemandPercent=0.0, throttleThresholdPercent=0.0, powerFlowMode="",
                  powerFlowModeValue=0, engineOnReason="", engineOnReasonValue=0)
     battery = dict(dataAvailable=False, voltHighLimit=0.0, voltLowLimit=0.0, voltActual=0.0, ampsActual=0.0,
-                   socMinPerc=0.0, socMaxPerc=0.0, socActual=0.0)
+                   socMinPerc=0.0, socMaxPerc=0.0, socActual=0.0,
+                   packTempC=0.0, coolantTempC=0.0, thermalDataAvailable=False)
 
     # brake lights: the body control module's lamp status
     lights_on = bool(cp.vl["BCM_Lamp_Stat_FD1"]["StopLghtOn_B_Stat"])
@@ -236,6 +239,10 @@ class CarStateExt:
       battery.update(dataAvailable=True, voltHighLimit=batt1["BattTrac_U_LimHi"], voltLowLimit=batt1["BattTrac_U_LimLo"],
                      voltActual=batt1["BattTrac_U_Actl"], ampsActual=amps, socMinPerc=batt3["BattTracSoc_Pc_MnPrtct"],
                      socMaxPerc=batt3["BattTracSoc_Pc_MxPrtct"], socActual=batt4["BattTracSoc2_Pc_Actl"])
+      # pack and battery-coolant temperatures; the pack sensor's raw 1022/1023 ("Unknown"/"Fault") decode to ~461 degC
+      pack_c = batt4["BattTrac_Te_Actl"]
+      if pack_c < THERMAL_PACK_MAX_C:
+        battery.update(packTempC=pack_c, coolantTempC=batt3["BattTracClnt_Te_Actl"], thermalDataAvailable=True)
 
     return dict(hybridDrive=drive, hybridBattery=battery, brakeLightStatus=lights, gps=car_state_bp_gps(cp))
 

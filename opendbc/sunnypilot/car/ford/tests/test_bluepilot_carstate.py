@@ -99,7 +99,8 @@ class TestCarStateExt(unittest.TestCase):
           packer.make_can_msg("Traffic_RecognitnData", cam, {"TsrVLim1MsgTxt_D_Rq": 55, "TsrVlUnitMsgTxt_D_Rq": 2}),
           packer.make_can_msg("Cluster_HEV_Data2", pt, {"PwrFlowTxt_D_Dsply": 5, "EngOnMsg1_D_Dsply": 1, "EffWhlLvl2_Pc_Dsply": 40}),
           packer.make_can_msg("Battery_Traction_1_FD1", pt, {"BattTrac_U_Actl": 350, "BattTrac_I_Actl": -20}),
-          packer.make_can_msg("Battery_Traction_4_FD1", pt, {"BattTracSoc2_Pc_Actl": 61}),
+          packer.make_can_msg("Battery_Traction_3_FD1", pt, {"BattTracClnt_Te_Actl": 24.0}),
+          packer.make_can_msg("Battery_Traction_4_FD1", pt, {"BattTracSoc2_Pc_Actl": 61, "BattTrac_Te_Actl": 31.5}),
           packer.make_can_msg("MtrTracData_1_FD1", pt, {"MtrTrac2_I_Actl": 30}),
           packer.make_can_msg("BCM_Lamp_Stat_FD1", pt, {"StopLghtOn_B_Stat": 1}),
         ]
@@ -112,6 +113,21 @@ class TestCarStateExt(unittest.TestCase):
         self.assertEqual((bp["hybridBattery"]["voltActual"], bp["hybridBattery"]["socActual"]), (350, 61))
         self.assertEqual(bp["hybridBattery"]["ampsActual"], -30 if car == CAR.FORD_MUSTANG_MACH_E_MK1 else -20)
         self.assertTrue(bp["brakeLightStatus"]["brakeLightsOn"])
+        self.assertEqual((bp["hybridBattery"]["thermalDataAvailable"], bp["hybridBattery"]["packTempC"], bp["hybridBattery"]["coolantTempC"]),
+                         (True, 31.5, 24.0))
+
+  def test_pack_sensor_fault_and_unknown_codes_read_as_unavailable(self):
+    for raw in (1022, 1023):  # BattTrac_Te_Actl "Unknown" and "Fault"
+      with self.subTest(raw=raw):
+        CP, CS = _car_state(CAR.FORD_ESCAPE_MK4, (0x365, 0x07A, 0x24B, 0x24C))
+        parsers = CS.get_can_parsers(CP, structs.CarParamsSP())
+        packer = CANPacker(DBC[CAR.FORD_ESCAPE_MK4][Bus.pt])
+        pt = parsers[Bus.pt].bus
+        msgs = [packer.make_can_msg("Battery_Traction_4_FD1", pt, {"BattTrac_Te_Actl": raw * 0.5 - 50})]
+        for p in parsers.values():
+          p.update([(0, msgs)])
+        CS.update(parsers)
+        self.assertFalse(CS.bp.car_state_bp["hybridBattery"]["thermalDataAvailable"])
 
   def test_optional_messages_never_required(self):
     # a car without the hybrid, lamp or sign recognition messages keeps CAN validity, CAN and CAN FD alike
