@@ -136,7 +136,6 @@ class Summary:
   total: int
   conflicts: list[str]
   overlap: list[str]
-  branch: bool = False  # RESOLVE exists
   resolve_pr: str = ""  # the open resolve PR
   hand: bool = False  # RESOLVE exists (every resolve here is a person's)
   behind: int = 0
@@ -165,7 +164,7 @@ def pr_body(s: Summary) -> str:
   how = []
   if s.conflicts:
     how = ["", "### How to resolve", "```sh", "git fetch origin",
-           f"git checkout -B {RESOLVE} origin/{RESOLVE if s.branch else INTEGRATION}",
+           f"git checkout -B {RESOLVE} origin/{RESOLVE if s.hand else INTEGRATION}",
            f"git merge --no-ff origin/{MIRROR}",
            "# fix the conflicted files, keeping the BluePilot hooks listed in .github/bluepilot-hooks.txt, git add them, then:",
            "git commit", f"git push origin {RESOLVE}  # then open a PR from it into {INTEGRATION}", "```"]
@@ -340,7 +339,7 @@ def sync(git: Git | None = None) -> int:
   sync_merges = not pl.hand and not pl.conflicts
   summary = Summary(up=up, base=inputs["base"], commits=git("log", "-n", "200", "--format=%h %s", f"{integration}..{up}").splitlines(),
                     total=int(git("rev-list", "--count", f"{integration}..{up}")), conflicts=pl.conflicts, overlap=inputs["overlap"],
-                    branch=bool(branch), hand=pl.hand, behind=pl.behind, merge=sync_merges)
+                    hand=pl.hand, behind=pl.behind, merge=sync_merges)
 
   resolve_pr = open_pr(RESOLVE) if branch else ""
   if resolve_pr:
@@ -358,6 +357,8 @@ def sync(git: Git | None = None) -> int:
   sync_pr = upsert_pr(MIRROR, f"sync: sunnypilot/opendbc master → {INTEGRATION}", pr_body(replace(summary, resolve_pr=resolve_pr)))
   # waits for a person: a conflict, or a resolve branch nobody has opened a PR for
   set_label(sync_pr, CONFLICT, bool(pl.conflicts) or (pl.hand and not resolve_pr))
+  if not sync_merges:
+    set_label(sync_pr, HOLD, False)  # a hold from an earlier run no longer applies: the conflict label (or resolve) says why it waits
   print(f"sync PR #{sync_pr}" + (f", resolve PR #{resolve_pr}" if resolve_pr else ""))
 
   if sync_merges:
@@ -406,6 +407,8 @@ def request() -> int:
 def review_prompt(path: str) -> str:
   """The review's prompt: the prompt file and the inputs the sync step handed over (REVIEW)."""
   r = json.loads(os.environ["REVIEW"])
+  # the prompt's INTEGRATION is the BluePilot side the review reads (r["bluepilot"]: for a resolve, the bp-opendbc commit it was
+  # built on); r["integration"] is bp-opendbc's tip, which post() writes into the review's marker
   lines = [Path(path).read_text(), "", "## Inputs", f"- BASE: {r['base']}", f"- UPSTREAM: {r['up']}", f"- INTEGRATION: {r['bluepilot']}"]
   if r["resolved"]:
     lines.append(f"- RESOLVED: {r['resolved']} (this PR is a resolve: review the resolved result)")
@@ -440,13 +443,24 @@ def merge() -> int:
   if not (view["headRefName"] == MIRROR and view["baseRefName"] == INTEGRATION and not view["isCrossRepository"] and view["state"] == "OPEN"):
     sys.exit(f"::error::#{pr} isn't this repo's open sync PR: {view}")
   why = hold_reason(has_overlap, review_of(pr, head, integration))
-  set_label(pr, HOLD, bool(why))
+  result = "" if why else wait_checks(pr, head)
+  if result == "fail":
+    why = "a required check failed or was canceled"
+  elif result == "pass":
+    why = hold_reason(has_overlap, review_of(pr, head, integration))  # a review request may have landed during the wait
+  set_label(pr, HOLD, bool(why))  # the label follows the state: the next run clears it once the reason is gone
   if why:
-    print(f"::notice::#{pr} is held: {why}. Merge it by hand with a merge commit, or ask for a fresh review.")
+    print(f"::notice::#{pr} is held: {why}. Merge it by hand with a merge commit, or fix it and let the next run merge it.")
     return 0
-  result = wait_checks(pr, head)
   if result != "pass":
-    print(f"::warning::#{pr} stays open: " + ("a required check failed" if result == "fail" else "the required checks didn't finish in 50 minutes"))
+    print(f"::warning::#{pr} stays open: the required checks didn't finish in 50 minutes")
+    return 0
+  # --admin skips GitHub's own checks, so nothing may have moved since the sync step looked: the next run redoes it
+  tip, ok1 = gh_api(f"repos/{REPO}/git/ref/heads/{INTEGRATION}", ".object.sha")
+  resolve, ok2 = gh_api(f"repos/{REPO}/git/ref/heads/{RESOLVE}", ".object.sha")  # a 404 is ""
+  if not (ok1 and ok2 and tip == integration and not resolve):
+    print(f"::notice::#{pr} not merged: {INTEGRATION} moved or {RESOLVE} appeared since the sync step (or reading them failed); "
+          + "the next run redoes it")
     return 0
   # --admin: the ruleset on bp-opendbc wants a PR up to date with its base, and this PR's head is the mirror itself, which never
   # holds bp-opendbc's own commits. The sync App is on that ruleset's bypass list; the required checks were waited for just above.
