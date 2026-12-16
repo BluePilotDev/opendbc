@@ -399,6 +399,36 @@ class TrailerLightTests(_Base):
     self.assertFalse(self._send_info(other))
     self.assertTrue(self._send_info(lit(INFO)))
 
+  def test_copy_of_previous_frame_after_real_light_arrives(self):
+    # a real light plugged in just before a copy of the frame without it arrives: the copy of that frame still counts
+    # while the latest is new; the latest itself, with its light, is never copied
+    for age, prev_counts in ((0, True), (199_999, True), (200_000, False)):
+      with self.subTest(age=age):
+        self._reset_safety_hooks()
+        self._set_time(1_000_000)
+        self._ready()
+        self._advance(150_000)
+        self._car(lit(INFO), with_length(LEN, 20))  # a real light, and a length of the car's own
+        self._advance(age)
+        self._inputs(LEFT)
+        self.assertEqual(prev_counts, self._send_info(lit(INFO)))
+        self.assertEqual(prev_counts, self._send_len(with_length(LEN, 9)))
+        self._advance(max(100_000, 200_000 - age))  # the latest no longer new
+        self._inputs(LEFT)
+        self.assertFalse(self._send_info(lit(INFO)))
+        self.assertFalse(self._send_len(with_length(LEN, 20)))
+        self.assertFalse(self._send_len(with_length(LEN, 9)))
+
+  def test_previous_frame_other_byte0_fields(self):
+    # the frame before has another byte-0 field set and no light: still a frame without a light
+    other = bytes([0x01]) + INFO[1:]
+    self._car(info=other)
+    self._inputs(LEFT)
+    self._advance(150_000)
+    self._car(info=lit(other))
+    self._inputs(LEFT)
+    self.assertTrue(self._send_info(lit(other)))
+
   def test_no_previous_before_two_frames(self):
     self._ready()
     for copy in (self.safety.safety_a, self.safety.safety_b):

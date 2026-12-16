@@ -112,9 +112,11 @@ class TestRelay(unittest.TestCase):
   def setUp(self):
     self.car = Car(make_CP())
     self.nanos = 1_000_000_000
+    self.info = INFO  # the car's own 0x443 that run_frames feeds
     self.feed()
 
-  def feed(self, info=INFO, length=LEN):
+  def feed(self, info=None, length=LEN):
+    info = self.info if info is None else info
     self.nanos += 1_000_000_000
     self.car.observe(self.nanos, [(TRAILER_INFO, info, 0), (APIM_REQUEST_1, length, 0)])
 
@@ -220,6 +222,34 @@ class TestRelay(unittest.TestCase):
     self.feed(INFO, with_length(LEN))
     self.assertEqual({a for a, _, _ in sum(self.run_frames(30, feed=False), [])}, {TRAILER_INFO})
 
+  def test_real_light_mid_session_keeps_length(self):
+    self.car.left = True
+    self.assertTrue(self.lit_sent(self.run_frames(20)))
+    self.info = with_light(INFO)  # a real light plugged in while the copies go out
+    sends = sum(self.run_frames(300), [])
+    self.assertNotIn(TRAILER_INFO, {a for a, _, _ in sends})  # the real light's own frames, not copies
+    self.assertGreaterEqual(sends.count((APIM_REQUEST_1, with_length(LEN), 2)), 3)  # the 0.9 m length stays
+    self.assertEqual({a for a, _, _ in sends}, {APIM_REQUEST_1})
+    self.car.left = False
+    self.car.standstill = True
+    self.assertEqual(self.run_frames(1, feed=False)[0], [(APIM_REQUEST_1, LEN, 2)])  # the car's own length at the stop
+    self.assertEqual(sum(self.run_frames(100), []), [])
+
+  def test_real_light_unplugged_mid_session_copies_resume(self):
+    self.car.left = True
+    self.run_frames(20)
+    self.info = with_light(INFO)
+    self.run_frames(200)
+    self.info = INFO  # the flaky plug drops out: the copied light is back at once
+    sends = self.run_frames(120)
+    first = next(i for i, s in enumerate(sends) if (TRAILER_INFO, with_light(INFO), 2) in s)
+    self.assertLessEqual(first, 100)
+
+  def test_real_light_before_session_still_left_alone(self):
+    self.info = with_light(INFO)
+    self.car.left = True
+    self.assertEqual(sum(self.run_frames(300), []), [])
+
   def test_stale_source_stops(self):
     self.car.left = True
     self.run_frames(20, feed=False)
@@ -321,6 +351,23 @@ class TestClosedLoopWithPanda(unittest.TestCase):
     self.assertFalse(any(lit[2510:]))      # off once stopped, and not back without a signal
     self.assertEqual(p.camera[APIM_REQUEST_1], LEN)
 
+  def test_real_light_plugged_in_while_moving(self):
+    # the comma's light and length, then a real light: the camera side keeps a light and the 0.9 m length until the stop
+    p = Panda(self, 2)
+    for i in range(2000):
+      p.left = 100 <= i < 200
+      if i == 500:
+        p.info = with_light(INFO)
+      p.standstill = i >= 1500
+      p.tick()
+      if 115 <= i < 1500:
+        self.assertTrue(p.lit(), i)
+        self.assertEqual(p.camera[APIM_REQUEST_1], with_length(LEN), i)
+      if i >= 1510:
+        self.assertEqual(p.camera[APIM_REQUEST_1], LEN, i)
+        self.assertEqual(p.camera[TRAILER_INFO], with_light(INFO), i)  # the real light's own
+    self.assertEqual(p.refused, [])
+
   def test_park_and_reverse_end_it(self):
     for gear in (GearShifter.park, GearShifter.reverse):
       with self.subTest(gear=gear):
@@ -356,7 +403,7 @@ class TestClosedLoopWithPanda(unittest.TestCase):
             p.standstill = rng.random() < 0.3
             parked = p.standstill and rng.random() < 0.3
             p.gear = rng.choice((GearShifter.park, GearShifter.reverse)) if parked else rng.choice(moving_gears)
-            p.info = INFO if rng.random() < 0.7 else INFO_PARK
+            p.info = rng.choice((INFO, INFO, INFO, INFO_PARK, with_light(INFO)))  # a real light, plugged or not
             p.source_paused = rng.random() < 0.1
           p.tick()
           lit_ticks += p.lit()

@@ -16,7 +16,8 @@ when it does. Its safety-param bit is set at car init from BPTrailerLightSideVie
 restart, and turning it off stops the relay at once.
 
 Nothing is sent when the car already says a light is plugged in, and its own trailer length (a SYNC trailer profile)
-is left as it is.
+is left as it is. A real light plugged in during a session replaces the copied light, and the copied length stays until
+the session ends, so the camera side never sees the length go while the truck moves.
 
 Any CAN FD Ford can turn it on, for a factory Trailer Side View or one enabled with FORScan; it was driven on an
 F-150 Lightning. The 16-byte Fords (TRON) and the CAN Fords are left out: their frames are another layout, and the
@@ -145,15 +146,19 @@ class TrailerLight:
       if (CS.out.standstill and not signal) or gear in END_GEARS:
         self.session = False
 
+    # a real light plugged in during a session: its own frames reach the camera side, and the 0.9 m length stays until
+    # the session ends. The length taken away under a connected light while moving turned blind-spot monitoring off
+    # until the truck was parked (route 00000074); a real light with no length of its own didn't (route 00000075)
+    keep_length = APIM_REQUEST_1 in self.sent
     sends: list[CanData] = []
-    if self.session and enabled and light_ok:
+    if self.session and enabled and (light_ok or keep_length):
       if starting or not self.sent:
         self.start_frame = frame
         self.sent = {}
       if length_ok and length_frame is not None:
         sends += self._changed(APIM_REQUEST_1, length_frame, frame, CAN.camera)
       # the light after the length, as the car sends them
-      if info is not None and (not length_ok or frame - self.start_frame >= LIGHT_DELAY_FRAMES):
+      if light_ok and info is not None and (not length_ok or frame - self.start_frame >= LIGHT_DELAY_FRAMES):
         sends += self._changed(TRAILER_INFO, info, frame, CAN.camera)
     elif self.sent:
       # the car's own frames, at once, the light first

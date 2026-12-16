@@ -250,13 +250,15 @@ static bool ford_trlr_held(bool held, uint32_t last_tx_ts) {
   return held && ford_trlr_session_on() && (safety_get_ts_elapsed(safety_ts, last_tx_ts) < FORD_TRLR_HOLD_US);
 }
 
-// the car's frame msg copies: its latest, or the one before while the latest is new. 0 if neither
+// the car's frame msg copies, one whose field is free (no light, no length): its latest, or the one before while the
+// latest is new. 0 if neither. A latest that isn't free doesn't hide the one before: a real light plugged in just
+// before a copy of the frame without it arrives
 static const uint8_t *ford_trlr_ref(const CANPacket_t *msg, const uint8_t latest[8], const uint8_t prev[8], uint32_t latest_ts,
-                                    bool prev_seen, uint32_t changed_byte, uint8_t mask) {
+                                    bool prev_seen, uint32_t changed_byte, uint8_t mask, bool latest_free, bool prev_free) {
   const uint8_t *ref = NULL;
-  if (ford_trlr_copy(msg, latest, changed_byte, mask)) {
+  if (latest_free && ford_trlr_copy(msg, latest, changed_byte, mask)) {
     ref = latest;
-  } else if (prev_seen && (safety_get_ts_elapsed(safety_ts, latest_ts) < FORD_TRLR_PREV_US) &&
+  } else if (prev_free && prev_seen && (safety_get_ts_elapsed(safety_ts, latest_ts) < FORD_TRLR_PREV_US) &&
              ford_trlr_copy(msg, prev, changed_byte, mask)) {
     ref = prev;
   } else {
@@ -269,8 +271,10 @@ static bool ford_trlr_tx_443(const CANPacket_t *msg) {
   bool allowed = false;
   const bool fresh = ford_trlr_fresh(safety.ford_trlr_info_seen, safety.ford_trlr_info_ts, FORD_TRLR_FRESH_US);
   const uint8_t *ref = ford_trlr_ref(msg, safety.ford_trlr_info, safety.ford_trlr_info_prev, safety.ford_trlr_info_ts,
-                                     safety.ford_trlr_info_prev_seen, 0U, 0x80U);
-  if (safety_setup.ford_trailer_light && fresh && (ref != NULL) && ((ref[0] & 0x80U) == 0U)) {  // no light plugged in
+                                     safety.ford_trlr_info_prev_seen, 0U, 0x80U,
+                                     (safety.ford_trlr_info[0] & 0x80U) == 0U,         // no light plugged in
+                                     (safety.ford_trlr_info_prev[0] & 0x80U) == 0U);
+  if (safety_setup.ford_trailer_light && fresh && (ref != NULL)) {
     if ((msg->data[0] & 0x80U) != 0U) {
       allowed = ford_trlr_changed_allowed(safety.ford_trlr_info_held, safety.ford_trlr_info_tx_ts);
       if (allowed) {
@@ -289,8 +293,10 @@ static bool ford_trlr_tx_227(const CANPacket_t *msg) {
   bool allowed = false;
   const bool fresh = ford_trlr_fresh(safety.ford_trlr_len_seen, safety.ford_trlr_len_ts, FORD_TRLR_FRESH_US);
   const uint8_t *ref = ford_trlr_ref(msg, safety.ford_trlr_len, safety.ford_trlr_len_prev, safety.ford_trlr_len_ts,
-                                     safety.ford_trlr_len_prev_seen, 6U, 0xFEU);
-  if (safety_setup.ford_trailer_light && fresh && (ref != NULL) && ((ref[6] >> 1) == FORD_TRLR_LEN_NO_DATA)) {
+                                     safety.ford_trlr_len_prev_seen, 6U, 0xFEU,
+                                     (safety.ford_trlr_len[6] >> 1) == FORD_TRLR_LEN_NO_DATA,  // no length of its own
+                                     (safety.ford_trlr_len_prev[6] >> 1) == FORD_TRLR_LEN_NO_DATA);
+  if (safety_setup.ford_trailer_light && fresh && (ref != NULL)) {
     const uint8_t length = msg->data[6] >> 1;  // Signal: Btt_L_Actl2
     if (length == FORD_TRLR_LEN_NO_DATA) {
       allowed = true;  // the car's own frame, sooner than forwarding: ends the hold
