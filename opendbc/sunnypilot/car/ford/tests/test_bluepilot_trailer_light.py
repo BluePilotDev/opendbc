@@ -1,7 +1,9 @@
 """BluePilot (bp-full): the trailer-light relay, sunnypilot/car/ford/bluepilot/trailer_light.py.
 
-The closed-loop tests run the car code against the panda's own safety (libsafety, safety/modes/ford.h): every frame the
-car code sends must be one the panda allows, and every frame the panda holds from the camera side must be replaced."""
+The closed-loop tests run the car code against the panda's own safety (libsafety, safety/modes/ford.h), with every frame
+the car code sends reaching the panda a random 0-30 ms late: the panda must allow every one (no copy is ever refused),
+and what the camera side sees must follow the session."""
+import random
 import unittest
 from types import SimpleNamespace as NS
 
@@ -9,19 +11,23 @@ from opendbc.car import structs
 from opendbc.car.ford.values import CAR, FordFlags, FordSafetyFlags
 from opendbc.car.structs import CarParams
 from opendbc.safety.tests.libsafety import libsafety_py
-from opendbc.sunnypilot.car.ford.bluepilot.trailer_light import (APIM_REQUEST_1, FORD_SAFETY_BP_TRAILER_LIGHT, LEN_MAX, MAX_SIGNAL_FRAMES,
-                                                                 TRAILER_INFO, TrailerLight, TrailerLightFrames,
+from opendbc.sunnypilot.car.ford.bluepilot.trailer_light import (APIM_REQUEST_1, FORD_SAFETY_BP_TRAILER_LIGHT, MIN_GAP_FRAMES,
+                                                                 TRAILER_INFO, TRAILER_LENGTH, TrailerLight, TrailerLightFrames,
                                                                  apply_trailer_light_safety_param, with_length, with_light)
 
 GearShifter = structs.CarState.GearShifter
 CAN = NS(main=0, camera=2)
 # the car's own frames, no light plugged in (Lightning, 2025 logs): 0x443 in drive, 0x227 with no trailer length
 INFO = bytes.fromhex("000010fffc000000")
+INFO_PARK = bytes.fromhex("000000fffc000000")  # byte 2 follows the gear
 LEN = bytes.fromhex("0000fc008000fc40")
 CANFD = int(FordFlags.CANFD)
 STEERING_DATA = 0x083
 GEAR_SHIFT = 0x05A
-GEAR_CODES = {GearShifter.park: 0, GearShifter.reverse: 1, GearShifter.neutral: 2, GearShifter.drive: 3}
+DESIRED_TORQ_BRK = 0x213
+GEAR_CODES = {GearShifter.park: 0, GearShifter.reverse: 1, GearShifter.neutral: 2, GearShifter.drive: 3,
+              GearShifter.sport: 4, GearShifter.low: 5}
+RESTORE = [(TRAILER_INFO, INFO, 2), (APIM_REQUEST_1, LEN, 2)]
 
 
 def make_CP(bit=True, car=CAR.FORD_F_150_LIGHTNING_MK1):
@@ -31,11 +37,8 @@ def make_CP(bit=True, car=CAR.FORD_F_150_LIGHTNING_MK1):
   return CP
 
 
-def params(on=True, length=None):
-  out = [NS(key="BPTrailerLightSideView", value=b"1" if on else b"0")]
-  if length is not None:
-    out.append(NS(key="BPTrailerLightLength", value=str(length).encode()))
-  return NS(params=out)
+def params(on=True):
+  return NS(params=[NS(key="BPTrailerLightSideView", value=b"1" if on else b"0")])
 
 
 class Car:
@@ -47,10 +50,11 @@ class Car:
     self.frame = 0
     self.left = self.right = False
     self.gear = GearShifter.drive
+    self.standstill = False
 
   def CS(self):
     return NS(bp=NS(trailer_light=self.frames),
-              out=NS(leftBlinker=self.left, rightBlinker=self.right, gearShifter=self.gear))
+              out=NS(leftBlinker=self.left, rightBlinker=self.right, gearShifter=self.gear, standstill=self.standstill))
 
   def observe(self, nanos, frames):
     self.frames.observe([(nanos, frames)])
@@ -65,12 +69,12 @@ class TestHelpers(unittest.TestCase):
   def test_light_and_length(self):
     self.assertEqual(with_light(INFO)[0], 0x80)
     self.assertEqual(with_light(INFO)[1:], INFO[1:])
-    for length in range(LEN_MAX + 1):
-      out = with_length(LEN, length)
-      self.assertEqual(out[6] >> 1, length)
-      self.assertEqual(out[6] & 1, LEN[6] & 1)
-      self.assertEqual(out[:6] + out[7:], LEN[:6] + LEN[7:])
-    self.assertEqual(with_length(bytes(6) + b"\x01\x00", 0)[6], 1)  # the low bit is kept
+    out = with_length(LEN)
+    self.assertEqual(out[6] >> 1, TRAILER_LENGTH)
+    self.assertEqual(TRAILER_LENGTH, 9)  # 0.9 m: shorter turns blind-spot monitoring off (route 0000006a)
+    self.assertEqual(out[6] & 1, LEN[6] & 1)
+    self.assertEqual(out[:6] + out[7:], LEN[:6] + LEN[7:])
+    self.assertEqual(with_length(bytes(6) + b"\x01\x00")[6], 0x13)  # the low bit is kept
 
 
 class TestStartupBit(unittest.TestCase):
@@ -100,78 +104,119 @@ class TestRelay(unittest.TestCase):
   def setUp(self):
     self.car = Car(make_CP())
     self.nanos = 1_000_000_000
-    self.car.observe(self.nanos, [(TRAILER_INFO, INFO, 0), (APIM_REQUEST_1, LEN, 0)])
+    self.feed()
 
-  def run_frames(self, n, CC_SP=None):
+  def feed(self, info=INFO, length=LEN):
+    self.nanos += 1_000_000_000
+    self.car.observe(self.nanos, [(TRAILER_INFO, info, 0), (APIM_REQUEST_1, length, 0)])
+
+  def run_frames(self, n, CC_SP=None, feed=True):
     out = []
     for _ in range(n):
+      if feed and self.car.frame % 100 == 0:
+        self.feed()
       out.append(self.car.step(params() if CC_SP is None else CC_SP))
     return out
+
+  @staticmethod
+  def lit_sent(sends):
+    return any(a == TRAILER_INFO and d[0] & 0x80 for s in sends for a, d, _ in s)
 
   def test_nothing_without_signal(self):
     self.assertEqual(sum(self.run_frames(50), []), [])
 
   def test_length_then_light(self):
     self.car.left = True
-    sends = self.run_frames(20, params(length=3))
-    self.assertEqual(sends[0], [(APIM_REQUEST_1, with_length(LEN, 3), 2)])
+    sends = self.run_frames(20)
+    self.assertEqual(sends[0], [(APIM_REQUEST_1, with_length(LEN), 2)])
     first_light = next(i for i, s in enumerate(sends) if any(a == TRAILER_INFO for a, _, _ in s))
     self.assertEqual(first_light, 10)
     self.assertEqual(sends[first_light], [(TRAILER_INFO, with_light(INFO), 2)])
 
-  def test_default_length_zero(self):
-    self.car.right = True
-    self.assertEqual(self.run_frames(1)[0][0][1][6] >> 1, 0)
-
-  def test_length_clamped(self):
-    for asked, sent in ((-3, 0), (12, LEN_MAX), (126, LEN_MAX), ("x", 0)):
-      self.setUp()
-      self.car.left = True
-      self.assertEqual(self.run_frames(1, params(length=asked))[0][0][1][6] >> 1, sent, asked)
-
-  def test_release_restores_light_first(self):
+  def test_light_stays_after_signal_while_moving(self):
     self.car.left = True
     self.run_frames(20)
     self.car.left = False
-    self.assertEqual(self.run_frames(1)[0], [(TRAILER_INFO, INFO, 2), (APIM_REQUEST_1, LEN, 2)])
-    self.assertEqual(sum(self.run_frames(30), []), [])
+    sends = self.run_frames(1000)  # 10 s on with no signal
+    self.assertTrue(all(a != TRAILER_INFO or d[0] & 0x80 for s in sends for a, d, _ in s))  # never the car's own
+    self.assertGreaterEqual(sum(1 for s in sends for a, _, _ in s if a == TRAILER_INFO), 10)
 
-  def test_setting_off_or_gear(self):
+  def test_light_goes_when_stopped(self):
+    self.car.left = True
+    self.run_frames(20)
+    self.car.left = False
+    self.run_frames(100)
+    self.car.standstill = True
+    self.assertEqual(self.run_frames(1, feed=False)[0], RESTORE)
+    self.assertEqual(sum(self.run_frames(100), []), [])
+
+  def test_held_stalk_at_a_stop_keeps_light(self):
+    self.car.standstill = True
+    self.car.left = True
+    self.assertTrue(self.lit_sent(self.run_frames(20)))
+    self.car.left = False
+    self.assertEqual(self.run_frames(1, feed=False)[0], RESTORE)
+
+  def test_light_goes_in_park_or_reverse(self):
+    for gear in (GearShifter.park, GearShifter.reverse):
+      with self.subTest(gear=gear):
+        self.setUp()
+        self.car.left = True
+        self.run_frames(20)
+        self.car.gear = gear  # even with the stalk still held
+        self.assertEqual(self.run_frames(1, feed=False)[0], RESTORE)
+        self.assertEqual(sum(self.run_frames(50), []), [])
+
+  def test_neutral_while_moving_keeps_light(self):
+    self.car.left = True
+    self.run_frames(20)
+    self.car.left = False
+    self.car.gear = GearShifter.neutral
+    self.assertTrue(self.lit_sent(self.run_frames(200)))
+
+  def test_starts_only_in_forward_gears(self):
+    for gear in (GearShifter.park, GearShifter.reverse, GearShifter.neutral):
+      with self.subTest(gear=gear):
+        self.setUp()
+        self.car.gear = gear
+        self.car.left = True
+        self.assertEqual(sum(self.run_frames(30), []), [])
+
+  def test_setting_off(self):
     self.car.left = True
     self.assertEqual(sum(self.run_frames(20, params(on=False)), []), [])
-    for gear in (GearShifter.park, GearShifter.reverse, GearShifter.neutral):
-      self.car.gear = gear
-      self.assertEqual(sum(self.run_frames(20), []), [])
 
-  def test_hazards_send_nothing(self):
+  def test_setting_turned_off_mid_session_restores(self):
+    self.car.left = True
+    self.run_frames(20)
+    self.assertEqual(self.run_frames(1, params(on=False), feed=False)[0], RESTORE)
+
+  def test_hazards_start_nothing(self):
     self.car.left = self.car.right = True
     self.assertEqual(sum(self.run_frames(20), []), [])
 
-  def test_real_light_or_length_left_alone(self):
-    self.car.observe(self.nanos + 1, [(TRAILER_INFO, with_light(INFO), 0), (APIM_REQUEST_1, with_length(LEN, 9), 0)])
+  def test_copies_spaced(self):
     self.car.left = True
-    self.assertEqual(sum(self.run_frames(30), []), [])
+    last: dict[int, int] = {}
+    for i, s in enumerate(self.run_frames(500)):
+      for a, _, _ in s:
+        if a in last:
+          self.assertGreaterEqual(i - last[a], MIN_GAP_FRAMES)
+        last[a] = i
+
+  def test_real_light_or_length_left_alone(self):
+    self.feed(with_light(INFO), with_length(LEN))
+    self.car.left = True
+    self.assertEqual(sum(self.run_frames(30, feed=False), []), [])
     # a length of the car's own (a trailer profile) with no light: the light only, the length kept
-    self.car.observe(self.nanos + 2, [(TRAILER_INFO, INFO, 0)])
-    self.assertEqual({a for a, _, _ in sum(self.run_frames(5), [])}, {TRAILER_INFO})
+    self.feed(INFO, with_length(LEN))
+    self.assertEqual({a for a, _, _ in sum(self.run_frames(30, feed=False), [])}, {TRAILER_INFO})
 
   def test_stale_source_stops(self):
     self.car.left = True
-    self.run_frames(20)
+    self.run_frames(20, feed=False)
     self.car.frames.now_nanos = self.nanos + 1_500_000_000
-    self.assertEqual(sum(self.run_frames(20), []), [])
-
-  def test_stops_after_a_minute(self):
-    self.car.left = True
-    for i in range(MAX_SIGNAL_FRAMES + 200):
-      if i % 100 == 0:
-        self.nanos += 1_000_000_000
-        self.car.observe(self.nanos, [(TRAILER_INFO, INFO, 0), (APIM_REQUEST_1, LEN, 0)])
-      sends = self.car.step(params())
-      if i == MAX_SIGNAL_FRAMES:  # the car's own frames go back
-        self.assertEqual(sends, [(TRAILER_INFO, INFO, 2), (APIM_REQUEST_1, LEN, 2)])
-      elif i > MAX_SIGNAL_FRAMES:
-        self.assertEqual(sends, [])
+    self.assertEqual(sum(self.run_frames(20, feed=False), []), [])
 
   def test_off_without_bit(self):
     car = Car(make_CP(bit=False))
@@ -186,73 +231,130 @@ class TestRelay(unittest.TestCase):
     self.assertEqual(sum((car.step(params()) for _ in range(30)), []), [])
 
 
-class TestClosedLoopWithPanda(unittest.TestCase):
-  """The car code and the panda at 100 Hz: the car's frames reach both, every send goes through the panda's tx hook and
-  what the camera side sees is followed, so a car-code change the panda would refuse fails here."""
+class Panda:
+  """The panda's safety at 100 Hz, with the car's frames and the car code's sends, each send a random delay late. The
+  truck's state (left, right, gear, standstill) reaches both only in its frames, at their rates: the car code reads
+  them from the same frames as the panda, after it."""
 
-  def setUp(self):
+  def __init__(self, test, seed, max_delay_us=30_000):
+    self.test = test
     self.safety = libsafety_py.libsafety
     self.safety.set_current_safety_param_sp(0)
     self.safety.set_safety_hooks(CarParams.SafetyModel.ford, int(FordSafetyFlags.CANFD) | FORD_SAFETY_BP_TRAILER_LIGHT)
-    self.assertTrue(self.safety.safety_a.setup.ford_trailer_light)
     self.safety.init_tests()
+    test.assertTrue(self.safety.safety_a.setup.ford_trailer_light)
     self.car = Car(make_CP())
+    self.rng = random.Random(seed)
+    self.max_delay_us = max_delay_us
     self.us = 1_000_000
-    self.camera = {}  # what the camera side last got: address -> bytes
+    self.pending: list[tuple[int, int, bytes]] = []  # (arrival us, addr, dat)
+    self.camera: dict[int, bytes] = {}  # what the camera side last got
+    self.refused: list[tuple[int, int, str]] = []
+    self.info = INFO
+    self.left = self.right = self.standstill = False
+    self.gear = GearShifter.drive
+    self.source_paused = False  # the truck's 0x443 and 0x227 stop coming
 
   def car_frame(self, addr, dat):
-    self.assertTrue(self.safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, 0, dat)))
+    self.safety.set_timer(self.us)
+    self.test.assertTrue(self.safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, 0, dat)))
     if self.safety.safety_fwd_hook(0, addr) != -1:
       self.camera[addr] = dat
     self.car.observe(self.us * 1000, [(addr, dat, 0)])
 
-  def tick(self, CC_SP=None):
-    self.safety.set_timer(self.us)
-    if self.car.frame % 100 == 0:
-      self.car_frame(TRAILER_INFO, INFO)
+  def deliver(self, until_us):
+    self.pending.sort()
+    while self.pending and self.pending[0][0] <= until_us:
+      t, addr, dat = self.pending.pop(0)
+      self.safety.set_timer(t)
+      if self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, 2, dat)):
+        self.camera[addr] = dat
+      else:
+        self.refused.append((t, addr, dat.hex()))
+
+  def tick(self):
+    car = self.car
+    if car.frame % 100 == 0 and not self.source_paused:
+      self.car_frame(TRAILER_INFO, self.info)
       self.car_frame(APIM_REQUEST_1, LEN)
-    if self.car.frame % 10 == 0:
-      self.car_frame(GEAR_SHIFT, bytes(6) + bytes([GEAR_CODES[self.car.gear]]) + bytes(1))
-    stalk = 1 if self.car.left else 2 if self.car.right else 0
+    if car.frame % 10 == 0:  # Gear_Shift_by_Wire_FD1, 10 Hz
+      self.car_frame(GEAR_SHIFT, bytes(6) + bytes([GEAR_CODES[self.gear]]) + bytes(1))
+      car.gear = self.gear
+    if car.frame % 2 == 0:  # DesiredTorqBrk, 50 Hz
+      self.car_frame(DESIRED_TORQ_BRK, bytes(3) + bytes([(1 if self.standstill else 0) << 3]) + bytes(4))
+      car.standstill = self.standstill
+    # Steering_Data_FD1 (the stalk); hazards are another switch, so the stalk stays in neutral
+    stalk = 0 if self.left == self.right else 1 if self.left else 2
     self.car_frame(STEERING_DATA, bytes([stalk << 4]) + bytes(7))
-    for addr, dat, bus in self.car.step(params(length=0) if CC_SP is None else CC_SP):
-      self.assertEqual(bus, 2)
-      self.assertTrue(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)), f"{self.car.frame} {addr:#x} {dat.hex()}")
-      self.camera[addr] = dat
+    car.left, car.right = self.left, self.right
+    for addr, dat, bus in car.step(params()):
+      self.test.assertEqual(bus, 2)
+      self.pending.append((self.us + self.rng.randrange(self.max_delay_us + 1), addr, dat))
+    self.deliver(self.us + 9_999)
     self.us += 10_000
 
   def lit(self):
     return bool(self.camera.get(TRAILER_INFO, b"\x00")[0] & 0x80)
 
+
+class TestClosedLoopWithPanda(unittest.TestCase):
   def test_drive_with_signals(self):
+    p = Panda(self, 0)
     lit = []
-    for i in range(3000):
-      self.car.left = 200 <= i < 900     # 7 s
-      self.car.right = 1500 <= i < 1530  # a tap
-      self.tick()
-      lit.append(self.lit())
-    # shown within ~150 ms of the stalk and steadily while held, gone at once when it returns
-    self.assertTrue(all(lit[215:900]))
+    for i in range(4000):
+      p.left = 200 <= i < 400
+      p.right = 1500 <= i < 1530      # a tap
+      p.standstill = 2500 <= i < 3000  # a stop, then on with no signal
+      p.tick()
+      lit.append(p.lit())
+    self.assertEqual(p.refused, [])
     self.assertFalse(any(lit[:200]))
-    self.assertFalse(any(lit[900:1500]))
-    self.assertTrue(all(lit[1515:1530]))
-    self.assertFalse(any(lit[1530:]))
-    self.assertEqual(self.camera[APIM_REQUEST_1], LEN)
+    self.assertTrue(all(lit[215:2500]))    # on from the signal until the stop, signals or not
+    self.assertFalse(any(lit[2510:]))      # off once stopped, and not back without a signal
+    self.assertEqual(p.camera[APIM_REQUEST_1], LEN)
 
-  def test_length_while_lit(self):
-    self.car.left = True
-    for _ in range(300):
-      self.tick()
-      if self.lit():
-        self.assertEqual(self.camera[APIM_REQUEST_1][6] >> 1, 0)
+  def test_park_and_reverse_end_it(self):
+    for gear in (GearShifter.park, GearShifter.reverse):
+      with self.subTest(gear=gear):
+        p = Panda(self, 1)
+        p.left = True
+        for i in range(600):
+          if i == 300:
+            p.standstill = True
+            p.gear = gear
+          p.tick()
+          if 220 <= i < 300:
+            self.assertTrue(p.lit())
+          if i >= 310:
+            self.assertFalse(p.lit())
+        self.assertEqual(p.refused, [])
 
-  def test_gear_change_mid_signal(self):
-    self.car.left = True
-    for i in range(600):
-      self.car.gear = GearShifter.reverse if 300 <= i < 400 else GearShifter.drive
-      self.tick()
-      if 320 <= i < 400:
-        self.assertFalse(self.lit())
+  def test_no_refusals_random_drives(self):
+    # many drives of random signals, stops, gear changes, the car's own frame changing, and delays of up to 30 ms:
+    # not one copy refused
+    moving_gears = (GearShifter.drive, GearShifter.drive, GearShifter.sport, GearShifter.low, GearShifter.neutral)
+    lit_ticks = 0
+    for seed in range(60):
+      with self.subTest(seed=seed):
+        p = Panda(self, seed)
+        rng = random.Random(1000 + seed)
+        state_until = 0
+        for i in range(3000):
+          if i >= state_until:
+            state_until = i + rng.randrange(1, 300)
+            choice = rng.random()
+            p.left = choice < 0.2
+            p.right = 0.2 <= choice < 0.35
+            p.standstill = rng.random() < 0.3
+            parked = p.standstill and rng.random() < 0.3
+            p.gear = rng.choice((GearShifter.park, GearShifter.reverse)) if parked else rng.choice(moving_gears)
+            p.info = INFO if rng.random() < 0.7 else INFO_PARK
+            p.source_paused = rng.random() < 0.1
+          p.tick()
+          lit_ticks += p.lit()
+        p.deliver(p.us + 100_000)
+        self.assertEqual(p.refused, [], seed)
+    self.assertGreater(lit_ticks, 30_000)  # the drives do light it (about half the time), so a pass means something
 
 
 if __name__ == "__main__":

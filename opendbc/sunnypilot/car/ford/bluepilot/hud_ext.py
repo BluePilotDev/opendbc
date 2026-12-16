@@ -13,7 +13,7 @@ from opendbc.sunnypilot.car.ford.bluepilot.trailer_light import TRAILER_LIGHT_PA
 
 # setting: BP7's default when the host doesn't publish it. The host publishes every one listed here (controlsd_ext), so
 # the trailer-light relay's settings ride along
-HUD_PARAMS: dict[str, bool | int] = {
+HUD_PARAMS = {
   "send_hands_free_cluster_msg": False,
   **LANE_CHANGE_PARAMS,
   **TRAILER_LIGHT_PARAMS,

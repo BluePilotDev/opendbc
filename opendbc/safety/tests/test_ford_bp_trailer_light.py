@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-# BluePilot (bp-full): the trailer-light relay (modes/ford.h ford_trlr_tx_443). With BluePilot's safety-param bit, while the
-# turn stalk is held in a forward gear, openpilot may send the camera side the car's own TrailerInfo_FD1 (0x443) with the
-# trailer-light bit set and its own APIM_Request_Signals_1_FD1 (0x227) with a trailer length of at most 0.9 m; the car's own
-# frames are held from the camera side meanwhile. Without the bit nothing changes.
+# BluePilot (bp-full): the trailer-light relay (modes/ford.h ford_trlr_tx_443). With BluePilot's safety-param bit, in a
+# session (from the turn stalk held in a forward gear until stopped with the stalk in neutral, or Park or Reverse, plus a
+# 0.5 s grace), openpilot may send the camera side the car's own TrailerInfo_FD1 (0x443) with the trailer-light bit set and
+# its own APIM_Request_Signals_1_FD1 (0x227) with a 0.9 m trailer; the car's own frames are held from the camera side
+# meanwhile. Without the bit nothing changes.
 import unittest
 from typing import TYPE_CHECKING
 from unittest import mock
@@ -23,7 +24,7 @@ MSG_APIM_Request_1 = 0x227
 # logged on a 2024 F-150 Lightning: no light plugged in, no trailer length (Btt_L_Actl2 126)
 INFO = bytes.fromhex("00 00 10 ff fc 00 00 00")
 LEN = bytes.fromhex("00 00 fc 00 80 00 fc 40")
-LEN_09 = bytes.fromhex("00 00 fc 00 80 00 12 40")  # a SYNC trailer profile's 0.9 m
+LEN_09 = bytes.fromhex("00 00 fc 00 80 00 12 40")  # a SYNC trailer profile's 0.9 m (the car's own)
 
 LEFT, RIGHT, NEUTRAL = 1, 2, 0
 PARK, REVERSE, NEUTRAL_GEAR, DRIVE, SPORT, LOW = 0, 1, 2, 3, 4, 5
@@ -74,10 +75,20 @@ class TrailerLightTests(_Base):
   def _send_len(self, dat: bytes) -> bool:
     return self._tx(make_msg(2, MSG_APIM_Request_1, dat=dat))
 
-  def _ready(self, side: int = LEFT, gear: int = DRIVE):
-    self._car()
+  def _moving(self, moving: bool):
+    return self._rx(self.packer.make_can_msg_safety("DesiredTorqBrk", 0, {"VehStop_D_Stat": 0 if moving else 1}))
+
+  def _inputs(self, side: int = NEUTRAL, gear: int = DRIVE, moving: bool = True):
+    self._moving(moving)
     self._gear(gear)
     self._stalk(side)
+
+  def _ready(self, side: int = LEFT, gear: int = DRIVE, moving: bool = True):
+    self._car()
+    self._inputs(side, gear, moving)
+
+  def _session(self) -> bool:
+    return bool(self.safety.safety_a.state.ford_trlr_active)
 
   def _ignore_frequency_check_msgs(self):
     # both come at 1 Hz and on change, like 0x417: comma's minimum rate is not asked of them
@@ -143,6 +154,7 @@ class TrailerLightTests(_Base):
     self._car(info=info)
     self._gear(DRIVE)
     self._stalk(NEUTRAL)
+    self._moving(True)
     self.assertTrue(self._send_info(info))
     self.assertFalse(self._info_held())
     self._stalk(LEFT)
@@ -152,37 +164,136 @@ class TrailerLightTests(_Base):
   def test_bytes_past_length_ignored(self):
     # the packet's buffer past its 8 bytes is never read
     self._ready()
-    for addr, dat in ((MSG_TrailerInfo_FD1, lit(INFO)), (MSG_APIM_Request_1, with_length(LEN, 0))):
+    for addr, dat in ((MSG_TrailerInfo_FD1, lit(INFO)), (MSG_APIM_Request_1, with_length(LEN, 9))):
       self.assertTrue(self._tx(libsafety_py.make_CANPacket(addr, 2, dat, 0xFF)))
 
   def test_lit_copy_each_side_and_forward_gear(self):
     for side in (LEFT, RIGHT):
       for gear in (DRIVE, SPORT, LOW):
-        with self.subTest(side=side, gear=gear):
-          self._reset_safety_hooks()
-          self._set_time(1_000_000)
-          self._ready(side, gear)
-          self.assertTrue(self._send_info(lit(INFO)))
-          self.assertTrue(self._info_held())
+        for moving in (False, True):
+          with self.subTest(side=side, gear=gear, moving=moving):
+            self._reset_safety_hooks()
+            self._set_time(1_000_000)
+            self._ready(side, gear, moving)
+            self.assertTrue(self._send_info(lit(INFO)))
+            self.assertTrue(self._send_len(with_length(LEN, 9)))
+            self.assertTrue(self._info_held())
+            self.assertTrue(self._len_held())
 
-  def test_no_lit_copy_without_signal(self):
+  def test_no_session_without_signal(self):
     self._ready(NEUTRAL)
+    self.assertFalse(self._session())
     self.assertFalse(self._send_info(lit(INFO)))
-    self.assertFalse(self._send_len(with_length(LEN, 0)))
+    self.assertFalse(self._send_len(with_length(LEN, 9)))
     self.assertFalse(self._info_held())
 
-  def test_no_lit_copy_outside_forward_gears(self):
+  def test_session_starts_only_in_forward_gears(self):
     for gear in (PARK, REVERSE, NEUTRAL_GEAR, 6, 14, 15):
       with self.subTest(gear=gear):
         self._reset_safety_hooks()
         self._set_time(1_000_000)
         self._ready(LEFT, gear)
+        self.assertFalse(self._session())
         self.assertFalse(self._send_info(lit(INFO)))
-        self.assertFalse(self._send_len(with_length(LEN, 0)))
+        self.assertFalse(self._send_len(with_length(LEN, 9)))
 
   def test_no_lit_copy_before_gear_seen(self):
     self._car()
+    self._moving(True)
     self._stalk(LEFT)
+    self.assertFalse(self._send_info(lit(INFO)))
+
+  def test_session_lasts_while_moving(self):
+    # the stalk back in neutral, in Drive or Neutral, moving: the light stays (taking it away turns blind spot off)
+    self._ready()
+    self.assertTrue(self._send_info(lit(INFO)))
+    for gear in (DRIVE, NEUTRAL_GEAR, SPORT, LOW, 6, 15):
+      for _ in range(20):
+        self._advance(150_000)
+        self._car()
+        self._inputs(NEUTRAL, gear, moving=True)
+        self.assertTrue(self._session(), gear)
+        self.assertTrue(self._send_info(lit(INFO)), gear)
+        self.assertTrue(self._send_len(with_length(LEN, 9)), gear)
+        self.assertTrue(self._info_held())
+
+  def test_held_stalk_keeps_session_when_stopped(self):
+    self._ready(LEFT, moving=False)
+    for _ in range(10):
+      self._advance(150_000)
+      self._car()
+      self._inputs(LEFT, DRIVE, moving=False)
+      self.assertTrue(self._send_info(lit(INFO)))
+
+  def _ends_after_grace(self, end_inputs):
+    """The session ends 0.5 s after the panda sees end_inputs: changed copies until then, none after, the hold with it"""
+    self._ready()
+    self.assertTrue(self._send_info(lit(INFO)))
+    self._advance(150_000)
+    end_inputs()
+    end = self.now
+    for t in (0, 100_000, 250_000, 499_999):
+      self._set_time(end + t)
+      end_inputs()
+      self.assertTrue(self._session(), t)
+      self.assertTrue(self._info_held(), t)
+      if t >= 100_000:
+        self.assertTrue(self._send_info(lit(INFO)), t)
+    self._set_time(end + 500_000)
+    self.assertFalse(self._send_info(lit(INFO)))  # the grace is over, even before the next frame
+    self.assertFalse(self._info_held())
+    end_inputs()
+    self.assertFalse(self._session())
+    self.assertFalse(self._info_held())
+    self.assertFalse(self._len_held())
+    self.assertFalse(self._send_info(lit(INFO)))
+    self.assertFalse(self._send_len(with_length(LEN, 9)))
+    self.assertTrue(self._send_info(INFO))  # the car's own frame always
+    self.assertTrue(self._send_len(LEN))
+
+  def test_ends_when_stopped_with_stalk_neutral(self):
+    self._ends_after_grace(lambda: self._inputs(NEUTRAL, DRIVE, moving=False))
+
+  def test_ends_in_park_even_with_stalk_held(self):
+    self._ends_after_grace(lambda: self._inputs(LEFT, PARK, moving=False))
+
+  def test_ends_in_reverse_even_with_stalk_held(self):
+    self._ends_after_grace(lambda: self._inputs(LEFT, REVERSE, moving=True))
+
+  def test_end_condition_clearing_restarts_grace(self):
+    self._ready()
+    self.assertTrue(self._send_info(lit(INFO)))
+    self._inputs(NEUTRAL, DRIVE, moving=False)
+    self._advance(400_000)
+    self._inputs(NEUTRAL, DRIVE, moving=True)  # rolling again before the end
+    self._advance(400_000)
+    self._inputs(NEUTRAL, DRIVE, moving=False)
+    self._advance(400_000)
+    self._inputs(NEUTRAL, DRIVE, moving=False)
+    self.assertTrue(self._session())  # 0.4 s into the new end
+    self._advance(100_000)
+    self._inputs(NEUTRAL, DRIVE, moving=False)
+    self.assertFalse(self._session())
+
+  def test_signal_in_grace_restarts_session(self):
+    self._ready()
+    self._inputs(NEUTRAL, DRIVE, moving=False)
+    self._advance(300_000)
+    self._inputs(RIGHT, DRIVE, moving=False)
+    self._advance(400_000)
+    self._inputs(RIGHT, DRIVE, moving=False)
+    self.assertTrue(self._session())
+    self.assertTrue(self._send_info(lit(INFO)))
+
+  def test_no_session_after_end_without_new_signal(self):
+    self._ready()
+    self._inputs(NEUTRAL, DRIVE, moving=False)
+    self._advance(500_000)
+    self._inputs(NEUTRAL, DRIVE, moving=False)
+    self.assertFalse(self._session())
+    self._advance(100_000)
+    self._inputs(NEUTRAL, DRIVE, moving=True)  # driving off with no signal
+    self.assertFalse(self._session())
     self.assertFalse(self._send_info(lit(INFO)))
 
   def test_stale_inputs(self):
@@ -190,34 +301,35 @@ class TrailerLightTests(_Base):
     self._ready()
     self._advance(300_001)
     self._car()
+    self._moving(True)
     self._gear(DRIVE)
     self.assertFalse(self._send_info(lit(INFO)))  # stalk stale
-    self._stalk(LEFT)
+    self._stalk(NEUTRAL)
+    self.assertTrue(self._send_info(lit(INFO)))
     self._advance(300_001)
     self._car()
-    self._stalk(LEFT)
+    self._stalk(NEUTRAL)
     self.assertFalse(self._send_info(lit(INFO)))  # gear stale
+    self.assertFalse(self._info_held())
     self._gear(DRIVE)
     self.assertTrue(self._send_info(lit(INFO)))
 
   def test_source_must_be_fresh(self):
     self._ready()
     self._advance(1_500_001)
-    self._gear(DRIVE)
-    self._stalk(LEFT)
+    self._inputs(LEFT)
     self.assertFalse(self._send_info(lit(INFO)))
     self.assertFalse(self._send_info(INFO))
-    self.assertFalse(self._send_len(with_length(LEN, 0)))
+    self.assertFalse(self._send_len(with_length(LEN, 9)))
     self.assertFalse(self._send_len(LEN))
     self._car()
     self.assertTrue(self._send_info(lit(INFO)))
 
   def test_never_before_a_source(self):
-    self._gear(DRIVE)
-    self._stalk(LEFT)
+    self._inputs(LEFT)
     self.assertFalse(self._send_info(lit(INFO)))
     self.assertFalse(self._send_info(INFO))
-    self.assertFalse(self._send_len(with_length(LEN, 0)))
+    self.assertFalse(self._send_len(with_length(LEN, 9)))
 
   def test_exact_copy_only(self):
     self._ready()
@@ -236,25 +348,70 @@ class TrailerLightTests(_Base):
       for bit in range(8):
         if byte == 6 and bit >= 1:
           continue
-        changed = bytearray(with_length(LEN, 0))
+        changed = bytearray(with_length(LEN, 9))
         changed[byte] ^= 1 << bit
         with self.subTest(byte=byte, bit=bit):
           self.assertFalse(self._send_len(bytes(changed)))
 
-  def test_length_range(self):
+  def test_only_09_m(self):
+    # 0.9 m, or the car's own no-length; a shorter trailer turns blind-spot monitoring off (route 0000006a)
     for length in range(128):
       with self.subTest(length=length):
         self._reset_safety_hooks()
         self._set_time(1_000_000)
         self._ready()
-        allowed = length <= 9 or length == 126  # 0-0.9 m, or the car's own no-length
-        self.assertEqual(allowed, self._send_len(with_length(LEN, length)))
+        self.assertEqual(length in (9, 126), self._send_len(with_length(LEN, length)))
+
+  def test_copy_of_previous_frame_while_latest_is_new(self):
+    # the car's frame changed (byte 2 follows the gear) just before a copy of the one before it arrived
+    info2 = INFO[:2] + b"\x00" + INFO[3:]
+    len2 = LEN[:3] + b"\x01" + LEN[4:]
+    for age, prev_counts in ((0, True), (199_999, True), (200_000, False)):
+      with self.subTest(age=age):
+        self._reset_safety_hooks()
+        self._set_time(1_000_000)
+        self._ready()
+        self._advance(150_000)
+        self._car(info2, len2)
+        self._advance(age)
+        self._inputs(LEFT)
+        self.assertEqual(prev_counts, self._send_info(lit(INFO)))  # the frame before
+        self.assertEqual(prev_counts, self._send_len(with_length(LEN, 9)))
+        self._advance(100_000)
+        self._inputs(LEFT)
+        self.assertTrue(self._send_info(lit(info2)))  # the latest, always
+        self.assertTrue(self._send_len(with_length(len2, 9)))
+
+  def test_two_frames_back_never_counts(self):
+    self._ready()
+    self._advance(150_000)
+    self._car(INFO[:2] + b"\x00" + INFO[3:])
+    self._car(INFO[:2] + b"\x20" + INFO[3:])
+    self._inputs(LEFT)
+    self.assertFalse(self._send_info(lit(INFO)))
+
+  def test_previous_frame_must_say_no_light(self):
+    # the frame before the latest had a real light: a copy of it is refused, changed or not
+    other = INFO[:2] + b"\x00" + INFO[3:]
+    self._car(info=lit(other))
+    self._ready()  # the latest: no light
+    self.assertFalse(self._send_info(lit(other)))
+    self.assertFalse(self._send_info(other))
+    self.assertTrue(self._send_info(lit(INFO)))
+
+  def test_no_previous_before_two_frames(self):
+    self._ready()
+    for copy in (self.safety.safety_a, self.safety.safety_b):
+      self.assertFalse(copy.state.ford_trlr_info_prev_seen)
+      self.assertFalse(copy.state.ford_trlr_len_prev_seen)
+    self.assertFalse(self._send_info(bytes(8)))  # the empty store before any frame is never a reference
+    self.assertFalse(self._send_info(lit(bytes(8))))
+    self.assertFalse(self._send_len(bytes(8)))
 
   def test_real_light_plugged_in(self):
     # the car says a light is plugged in: the relay never changes or holds anything
     self._car(info=lit(INFO))
-    self._gear(DRIVE)
-    self._stalk(LEFT)
+    self._inputs(LEFT)
     self.assertFalse(self._send_info(lit(INFO)))
     self.assertFalse(self._send_info(INFO))
     self.assertFalse(self._info_held())
@@ -262,9 +419,8 @@ class TrailerLightTests(_Base):
   def test_car_length_kept(self):
     # a SYNC trailer profile's own length passes through: no changed or unchanged copy
     self._car(length=LEN_09)
-    self._gear(DRIVE)
-    self._stalk(LEFT)
-    self.assertFalse(self._send_len(with_length(LEN_09, 0)))
+    self._inputs(LEFT)
+    self.assertFalse(self._send_len(with_length(LEN_09, 9)))
     self.assertFalse(self._send_len(LEN_09))
     self.assertTrue(self._send_info(lit(INFO)))  # the light still may
     self.assertFalse(self._len_held())
@@ -274,41 +430,36 @@ class TrailerLightTests(_Base):
     self.assertTrue(self._send_info(INFO))
     self.assertTrue(self._send_len(LEN))
 
-  def test_hold_and_release_on_stalk(self):
+  def test_hold_and_release(self):
     self._ready()
     self.assertFalse(self._info_held())
     self.assertFalse(self._len_held())
-    self.assertTrue(self._send_len(with_length(LEN, 0)))
+    self.assertTrue(self._send_len(with_length(LEN, 9)))
     self.assertTrue(self._len_held())
     self.assertFalse(self._info_held())
     self.assertTrue(self._send_info(lit(INFO)))
     self.assertTrue(self._info_held())
     self._stalk(NEUTRAL)
+    self.assertTrue(self._info_held())  # the session goes on with the stalk back
+    self.assertTrue(self._send_info(INFO))  # the host's own release
+    self.assertTrue(self._send_len(LEN))
     self.assertFalse(self._info_held())
     self.assertFalse(self._len_held())
-    self.assertTrue(self._send_info(INFO))
-    self.assertTrue(self._send_len(LEN))
-
-  def test_unchanged_copy_ends_hold(self):
-    self._ready()
-    self.assertTrue(self._send_info(lit(INFO)))
-    self.assertTrue(self._send_info(INFO))
-    self.assertFalse(self._info_held())
 
   def test_hold_expires_without_copies(self):
     self._ready()
     self.assertTrue(self._send_info(lit(INFO)))
-    self.assertTrue(self._send_len(with_length(LEN, 0)))
+    self.assertTrue(self._send_len(with_length(LEN, 9)))
     self._advance(1_199_000)
-    self._stalk(LEFT)
+    self._inputs(LEFT)
     self.assertTrue(self._info_held())
     self.assertTrue(self._len_held())
     self._advance(1_000)
-    self._stalk(LEFT)
+    self._inputs(LEFT)
     self.assertFalse(self._info_held())
     self.assertFalse(self._len_held())
 
-  def test_hold_ends_when_stalk_goes_stale(self):
+  def test_hold_ends_when_inputs_go_stale(self):
     self._ready()
     self.assertTrue(self._send_info(lit(INFO)))
     self._advance(300_001)
@@ -318,39 +469,28 @@ class TrailerLightTests(_Base):
   def test_copies_spaced(self):
     self._ready()
     self.assertTrue(self._send_info(lit(INFO)))
-    self.assertTrue(self._send_len(with_length(LEN, 0)))
+    self.assertTrue(self._send_len(with_length(LEN, 9)))
     self._advance(99_999)
-    self._stalk(LEFT)
+    self._inputs(LEFT)
     self.assertFalse(self._send_info(lit(INFO)))
-    self.assertFalse(self._send_len(with_length(LEN, 0)))
+    self.assertFalse(self._send_len(with_length(LEN, 9)))
     self._advance(1)
-    self._stalk(LEFT)
+    self._inputs(LEFT)
     self.assertTrue(self._send_info(lit(INFO)))
-    self.assertTrue(self._send_len(with_length(LEN, 0)))
+    self.assertTrue(self._send_len(with_length(LEN, 9)))
 
-  def test_one_minute_per_signal(self):
+  def test_long_session(self):
+    # an hour's drive after one signal: the light stays the whole way
     self._ready()
     start = self.now
-    while self.now + 500_000 - start < 60_000_000:
-      self._advance(500_000)
+    while self.now - start < 3_600_000_000:
+      self._advance(1_000_000)
       self._car()
-      self._gear(DRIVE)
-      self._stalk(LEFT)
-      self.assertTrue(self._send_info(lit(INFO)), self.now - start)
-    self._set_time(start + 60_000_000)
-    self._car()
-    self._gear(DRIVE)
-    self._stalk(LEFT)
-    self.assertFalse(self._send_info(lit(INFO)))
-    self.assertFalse(self._send_len(with_length(LEN, 0)))
-    # a new signal starts a new minute
-    self._stalk(NEUTRAL)
-    self._advance(100_000)
-    self._gear(DRIVE)
-    self._stalk(RIGHT)
-    self.assertTrue(self._send_info(lit(INFO)))
+      self._inputs(NEUTRAL)
+      self.assertTrue(self._send_info(lit(INFO)))
+    self.assertTrue(self._session())
 
-  def test_side_change_keeps_signal(self):
+  def test_side_change_keeps_session(self):
     self._ready(LEFT)
     self.assertTrue(self._send_info(lit(INFO)))
     self._stalk(RIGHT)
@@ -383,7 +523,7 @@ class TestFordCANFDWithoutTrailerLightBit(ford.TestFordCANFDStockSafety):
     self._rx(self.packer.make_can_msg_safety("Steering_Data_FD1", 0, {"TurnLghtSwtch_D_Stat": LEFT}))
     for dat in (INFO, lit(INFO)):
       self.assertFalse(self._tx(make_msg(2, MSG_TrailerInfo_FD1, dat=dat)))
-    for dat in (LEN, with_length(LEN, 0)):
+    for dat in (LEN, with_length(LEN, 9)):
       self.assertFalse(self._tx(make_msg(2, MSG_APIM_Request_1, dat=dat)))
     self.assertEqual(2, self.safety.safety_fwd_hook(0, MSG_TrailerInfo_FD1))
     self.assertEqual(2, self.safety.safety_fwd_hook(0, MSG_APIM_Request_1))
