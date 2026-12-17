@@ -27,6 +27,7 @@ GOOD, LOOK, STOP = "✅ Good to merge", "⚠️ Needs a look:", "❌ Do not merg
 REQUEST = "@bluepilot-sync review"
 HOLD, CONFLICT = "sync-hold", "sync-conflict"
 MARK = "<!-- sync-review"
+CHECKS = re.compile(r"<!-- sync-checks ([0-9a-f]{40}) ([0-9a-f]{40}) (\S+) -->")
 INCOMPLETE = ("_This review was given a truncated diff or not every file (its table says which), so it can't clear a merge: "
               + "with files both sides changed, the PR waits for a person._")
 
@@ -196,6 +197,33 @@ def pr_body(s: Summary) -> str:
   ])
 
 
+def checks_mark(head: str, integration: str, since: str) -> str:
+  """The hidden line in the sync PR's body: its checks count for this head against this bp-opendbc commit, and only the runs
+  started at or after `since` ("" = all of the head's runs)."""
+  return f"<!-- sync-checks {head} {integration} {since or '-'} -->"
+
+
+def checks_record(body: str) -> tuple[str, str, str] | None:
+  m = CHECKS.search(body)
+  return (m[1], m[2], "" if m[3] == "-" else m[3]) if m else None
+
+
+def checks_since(old_body: str, head: str, integration: str, now: str) -> tuple[str, bool]:
+  """Which of the head's check runs count against this bp-opendbc commit, and whether CI must run again first. A new head (or a
+  new PR) gets its runs from the push or the open, against the base of that moment: all of them count. The same head on a base
+  that moved since its runs were recorded must run again: only runs started from now count."""
+  rec = checks_record(old_body)
+  if not rec or rec[0] != head:
+    return "", False
+  if rec[1] == integration:
+    return rec[2], False
+  return now, True
+
+
+def now() -> str:
+  return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
 # --- the job: everything below talks to GitHub ---
 
 def gh(*args: str, check: bool = True) -> str:
@@ -249,12 +277,22 @@ def merged_before(head: str) -> bool:
                     "--json", "headRefOid,isCrossRepository", "-q", "map(select(.isCrossRepository | not)) | .[].headRefOid").split()
 
 
-def upsert_pr(head: str, title: str, body: str) -> str:
-  pr = open_pr(head)
-  if pr:
-    gh("pr", "edit", pr, "-R", REPO, "--body", body)
-    return pr
-  return gh("pr", "create", "-R", REPO, "--head", head, "--base", INTEGRATION, "--title", title, "--body", body).rsplit("/", 1)[-1]
+def upsert_pr(head_ref: str, title: str, body: str, head: str, integration: str) -> str:
+  """Open or update the sync PR, with the checks record for its head and base. When bp-opendbc moved under an unchanged head,
+  the PR is closed and reopened, so CI runs again against the current base: the --admin merge skips the up-to-date rule, so the
+  checks it relies on must be from this base."""
+  pr = open_pr(head_ref)
+  old = gh("pr", "view", pr, "-R", REPO, "--json", "body", "-q", ".body") if pr else ""
+  since, rerun = checks_since(old, head, integration, now())
+  body = f"{body.rstrip()}\n\n{checks_mark(head, integration, since)}\n"
+  if not pr:
+    return gh("pr", "create", "-R", REPO, "--head", head_ref, "--base", INTEGRATION, "--title", title, "--body", body).rsplit("/", 1)[-1]
+  gh("pr", "edit", pr, "-R", REPO, "--body", body)
+  if rerun:
+    gh("pr", "close", pr, "-R", REPO)
+    gh("pr", "reopen", pr, "-R", REPO)
+    print(f"#{pr}: {INTEGRATION} moved since its checks ran; reopened to run them again")
+  return pr
 
 
 def set_label(pr: str, label: str, on: bool) -> None:
@@ -285,14 +323,17 @@ def review_of(pr: str, head: str, integration: str) -> str | None:
   return next((c["body"] for c in bot_reviews(pr) if c["body"].split("\n", 1)[0] in heads), None)
 
 
-def wait_checks(pr: str, head: str, minutes: int = 50) -> str:
-  """"pass", "fail" or "timeout". Skipped counts as passed, as in branch protection; canceled as failed."""
+def wait_checks(pr: str, head: str, minutes: int = 50, since: str = "") -> str:
+  """"pass", "fail" or "timeout". With since, only runs started then or later count (the runs after a reopen). Skipped counts as
+  passed, as in branch protection; canceled as failed."""
   for _ in range(minutes * 3):
     # only trust checks for the new head: right after a push the PR can still show the old one's
     if gh("pr", "view", pr, "-R", REPO, "--json", "headRefOid", "-q", ".headRefOid", check=False) == head:
-      out = gh("pr", "checks", pr, "-R", REPO, "--json", "name,bucket,event", check=False)  # exits non-zero while pending
-      # the PR's runs only: upstream's `tests` also runs on the push to the mirror
-      checks = [c for c in json.loads(out or "[]") if c["name"] in REQUIRED and c["event"] == "pull_request"]
+      out = gh("pr", "checks", pr, "-R", REPO, "--json", "name,bucket,event,startedAt", check=False)  # exits non-zero while pending
+      # the PR's runs only (upstream's `tests` also runs on the push to the mirror), and only those from since on (a run not
+      # started yet has no start time, or a zero date: it counts once it starts)
+      checks = [c for c in json.loads(out or "[]")
+                if c["name"] in REQUIRED and c["event"] == "pull_request" and (c.get("startedAt") or "") >= since]
       if any(c["bucket"] in ("fail", "cancel") for c in checks):
         return "fail"
       # a name passes only when every run with it has
@@ -365,7 +406,8 @@ def sync(git: Git | None = None) -> int:
       gh("pr", "comment", resolve_pr, "-R", REPO, "--body", note)
     for c in old if not pl.behind else []:
       gh("api", "-X", "DELETE", f"repos/{REPO}/issues/comments/{c}")
-  sync_pr = upsert_pr(MIRROR, f"sync: sunnypilot/opendbc master → {INTEGRATION}", pr_body(replace(summary, resolve_pr=resolve_pr)))
+  sync_pr = upsert_pr(MIRROR, f"sync: sunnypilot/opendbc master → {INTEGRATION}", pr_body(replace(summary, resolve_pr=resolve_pr)),
+                      up, integration)
   # waits for a person: a conflict, or a resolve branch nobody has opened a PR for
   set_label(sync_pr, CONFLICT, bool(pl.conflicts) or (pl.hand and not resolve_pr))
   if not sync_merges:
@@ -523,8 +565,12 @@ def merge() -> int:
   view = json.loads(gh("pr", "view", pr, "-R", REPO, "--json", "headRefName,baseRefName,isCrossRepository,state"))
   if not (view["headRefName"] == MIRROR and view["baseRefName"] == INTEGRATION and not view["isCrossRepository"] and view["state"] == "OPEN"):
     sys.exit(f"::error::#{pr} isn't this repo's open sync PR: {view}")
+  rec = checks_record(gh("pr", "view", pr, "-R", REPO, "--json", "body", "-q", ".body"))
+  if not rec or rec[:2] != (head, integration):  # never merge on checks from before the base moved
+    print(f"::notice::#{pr} not merged: its checks aren't recorded for {head[:8]} on {integration[:8]}; the next run looks again")
+    return 0
   why = hold_reason(has_overlap, review_of(pr, head, integration))
-  result = "" if why else wait_checks(pr, head)
+  result = "" if why else wait_checks(pr, head, since=rec[2])
   if result == "fail":
     why = "a required check failed or was canceled"
   elif result == "pass":
@@ -536,7 +582,8 @@ def merge() -> int:
   if result != "pass":
     print(f"::warning::#{pr} stays open: the required checks didn't finish in 50 minutes")
     return 0
-  # --admin skips GitHub's own checks, so nothing may have moved since the sync step looked: the next run redoes it
+  # --admin skips GitHub's own checks, so nothing may have moved since the sync step looked: the next run redoes it. With the
+  # record matching (head, integration) above, the checks waited for ran against this very base.
   tip, ok1 = gh_api(f"repos/{REPO}/git/ref/heads/{INTEGRATION}", ".object.sha")
   resolve, ok2 = gh_api(f"repos/{REPO}/git/ref/heads/{RESOLVE}", ".object.sha")  # a 404 is ""
   if not (ok1 and ok2 and tip == integration and not resolve):

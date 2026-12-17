@@ -288,6 +288,23 @@ class TestPost(unittest.TestCase):
         self.assertIsNone(bp_sync.review_of("5", "a" * 40, "c" * 40))
 
 
+class TestChecksRecord(unittest.TestCase):
+  H, I, J = "a" * 40, "b" * 40, "c" * 40
+
+  def test_read_back(self):
+    self.assertEqual(bp_sync.checks_record(f"text\n{bp_sync.checks_mark(self.H, self.I, '2026-12-17T10:00:00Z')}\n"),
+                     (self.H, self.I, "2026-12-17T10:00:00Z"))
+    self.assertEqual(bp_sync.checks_record(bp_sync.checks_mark(self.H, self.I, "")), (self.H, self.I, ""))
+    self.assertIsNone(bp_sync.checks_record("no record here"))
+
+  def test_which_runs_count(self):
+    mark = bp_sync.checks_mark(self.H, self.I, "2026-12-16T09:00:00Z")
+    self.assertEqual(bp_sync.checks_since("", self.H, self.I, "NOW"), ("", False))  # a new PR
+    self.assertEqual(bp_sync.checks_since(mark, self.J, self.I, "NOW"), ("", False))  # a new head
+    self.assertEqual(bp_sync.checks_since(mark, self.H, self.I, "NOW"), ("2026-12-16T09:00:00Z", False))  # nothing moved
+    self.assertEqual(bp_sync.checks_since(mark, self.H, self.J, "NOW"), ("NOW", True))  # the base moved: run again
+
+
 class TestBody(unittest.TestCase):
   def body(self, **kw) -> str:
     s = {"up": "a" * 40, "base": "b" * 40, "commits": ["aaaaaaa fix"], "total": 1, "conflicts": [], "overlap": []}
@@ -315,9 +332,10 @@ class TestBody(unittest.TestCase):
 
 class FakeGh:
   """gh with canned answers; every call is recorded."""
-  def __init__(self, open_prs=None, merged=(), comments=None, view=None, head="", checks=None, labels=()):
+  def __init__(self, open_prs=None, merged=(), comments=None, view=None, head="", checks=None, labels=(), body=""):
     self.open, self.merged, self.comments = dict(open_prs or {}), list(merged), comments or {}
     self.view, self.head, self.checks, self.labels, self.calls = view or {}, head, checks or [], list(labels), []
+    self.body = body
 
   def __call__(self, *args: str, check: bool = True) -> str:
     self.calls.append(args)
@@ -330,6 +348,8 @@ class FakeGh:
       return f"https://github.com/{bp_sync.REPO}/pull/{n}"
     if a[:2] == ["pr", "view"]:
       fields = a[a.index("--json") + 1]
+      if fields == "body":
+        return self.body
       return "\n".join(self.labels) if fields == "labels" else self.head if fields == "headRefOid" else json.dumps(self.view)
     if a[:2] == ["pr", "checks"]:
       return json.dumps(self.checks)
@@ -378,6 +398,39 @@ class TestSyncJob(unittest.TestCase):
   def body(self, fake: FakeGh) -> str:
     edits = fake.did("pr", "edit", "5", "-R", bp_sync.REPO, "--body")
     return edits[-1][-1]
+
+  def edited_body(self, fake: FakeGh) -> str:
+    return [c for c in fake.calls if c[:2] == ("pr", "edit") and "--body" in c][-1][-1]
+
+  def test_a_new_sync_pr_records_its_head_and_base_and_counts_all_runs(self):
+    fake = FakeGh()
+    self.sync(fake)
+    body = [c for c in fake.calls if c[:2] == ("pr", "create")][0][-1]
+    self.assertEqual(bp_sync.checks_record(body), (self.u, self.i, ""))
+
+  def test_the_base_moving_under_the_same_head_reopens_the_pr(self):
+    old_base = self.r.commit([self.s], {"bp.py": "bp 1\n"})
+    fake = FakeGh(open_prs={bp_sync.MIRROR: "5"}, body=f"old\n\n{bp_sync.checks_mark(self.u, old_base, '')}\n")
+    with mock.patch.object(bp_sync, "now", lambda: "2026-12-17T10:00:00Z"):
+      self.sync(fake)
+    self.assertEqual(bp_sync.checks_record(self.edited_body(fake)), (self.u, self.i, "2026-12-17T10:00:00Z"))
+    close, reopen = fake.did("pr", "close", "5"), fake.did("pr", "reopen", "5")
+    self.assertTrue(close and reopen)
+    self.assertLess(fake.calls.index(close[0]), fake.calls.index(reopen[0]))
+
+  def test_nothing_moved_keeps_the_record_and_reruns_nothing(self):
+    fake = FakeGh(open_prs={bp_sync.MIRROR: "5"}, body=f"old\n\n{bp_sync.checks_mark(self.u, self.i, '2026-12-16T09:00:00Z')}\n")
+    self.sync(fake)
+    self.assertEqual(bp_sync.checks_record(self.edited_body(fake)), (self.u, self.i, "2026-12-16T09:00:00Z"))
+    self.assertFalse(fake.did("pr", "close") or fake.did("pr", "reopen"))
+
+  def test_a_new_head_counts_all_of_its_runs(self):
+    old_head = self.r.commit([self.s], {"up.py": "older\n"})
+    old_base = self.r.commit([self.s], {"bp.py": "bp 1\n"})
+    fake = FakeGh(open_prs={bp_sync.MIRROR: "5"}, body=f"{bp_sync.checks_mark(old_head, old_base, '2026-12-16T09:00:00Z')}")
+    self.sync(fake)
+    self.assertEqual(bp_sync.checks_record(self.edited_body(fake)), (self.u, self.i, ""))
+    self.assertFalse(fake.did("pr", "reopen"))
 
   def test_a_clean_sync_is_handed_to_the_merge_step(self):
     fake = FakeGh(open_prs={bp_sync.MIRROR: "5"})
@@ -494,14 +547,16 @@ class TestMergeStep(unittest.TestCase):
   GOOD = "✅ Good to merge: fine."
 
   def merge(self, review: str | None, overlap: str = "", view: dict | None = None, checks: str = "pass", after: str | None = "same",
-            tip: str = "b" * 40, resolve: str = "", labels=()) -> FakeGh:
+            tip: str = "b" * 40, resolve: str = "", labels=(), record: tuple | None = ("a" * 40, "b" * 40, "")) -> FakeGh:
     """review: before the wait; after: the review read once the checks passed ("same" = unchanged). tip / resolve: what GitHub
-    says right before the merge (bp-opendbc's head, the resolve branch's head or "" for none)."""
-    fake = FakeGh(view=view or self.VIEW, labels=labels)
+    says right before the merge (bp-opendbc's head, the resolve branch's head or "" for none). record: the body's checks record."""
+    fake = FakeGh(view=view or self.VIEW, labels=labels, body=f"body\n\n{bp_sync.checks_mark(*record)}\n" if record else "body")
+    self.since = []
     reviews = iter([review, review if after == "same" else after])
     refs = {f"repos/{bp_sync.REPO}/git/ref/heads/{bp_sync.INTEGRATION}": tip, f"repos/{bp_sync.REPO}/git/ref/heads/{bp_sync.RESOLVE}": resolve}
     env = {"PR": "5", "HEAD": "a" * 40, "INTEGRATION": "b" * 40, "OVERLAP": overlap, "SYNC_ASSIGNEES": "alice"}
-    with mock.patch.multiple(bp_sync, gh=fake, review_of=lambda *a: next(reviews), wait_checks=lambda pr, head: checks,
+    with mock.patch.multiple(bp_sync, gh=fake, review_of=lambda *a: next(reviews),
+                             wait_checks=lambda pr, head, since="": self.since.append(since) or checks,
                              gh_api=lambda path, q: (refs[path], True)), \
          mock.patch.dict(os.environ, env):
       self.assertEqual(bp_sync.merge(), 0)
@@ -552,6 +607,17 @@ class TestMergeStep(unittest.TestCase):
         self.assertFalse(fake.did("pr", "merge"))
         self.assertFalse(self.held(fake))
 
+  def test_checks_not_recorded_for_this_head_and_base_never_merge(self):
+    for record in (None, ("a" * 40, "c" * 40, ""), ("c" * 40, "b" * 40, "")):
+      with self.subTest(record=record):
+        fake = self.merge(self.GOOD, record=record)
+        self.assertFalse(fake.did("pr", "merge"))
+        self.assertEqual(self.since, [])  # nothing waited for either
+
+  def test_only_runs_since_the_record_count(self):
+    self.assertTrue(self.merge(self.GOOD, record=("a" * 40, "b" * 40, "2026-12-17T10:00:00Z")).did("pr", "merge", "5"))
+    self.assertEqual(self.since, ["2026-12-17T10:00:00Z"])
+
   def test_a_resolve_or_fork_pr_is_never_merged(self):
     for view in ({**self.VIEW, "headRefName": bp_sync.RESOLVE}, {**self.VIEW, "isCrossRepository": True}):
       with self.subTest(view=view), self.assertRaises(SystemExit):
@@ -559,13 +625,23 @@ class TestMergeStep(unittest.TestCase):
 
 
 class TestWaitChecks(unittest.TestCase):
-  def wait(self, checks: list[dict]) -> str:
-    fake = FakeGh(head="a" * 40, checks=checks)
-    with mock.patch.object(bp_sync, "gh", fake), mock.patch.object(bp_sync.time, "sleep"):
-      return bp_sync.wait_checks("5", "a" * 40, minutes=1)
+  BEFORE, AFTER = "2026-12-17T09:00:00Z", "2026-12-17T10:30:00Z"
 
-  def passing(self, *names: str) -> list[dict]:
-    return [{"name": n, "bucket": "pass", "event": "pull_request"} for n in names]
+  def wait(self, checks: list[dict], since: str = "") -> str:
+    fake = FakeGh(head="a" * 40, checks=[{"startedAt": self.BEFORE, **c} for c in checks])
+    with mock.patch.object(bp_sync, "gh", fake), mock.patch.object(bp_sync.time, "sleep"):
+      return bp_sync.wait_checks("5", "a" * 40, minutes=1, since=since)
+
+  def passing(self, *names: str, started: str = BEFORE) -> list[dict]:
+    return [{"name": n, "bucket": "pass", "event": "pull_request", "startedAt": started} for n in names]
+
+  def test_runs_from_before_the_reopen_do_not_count(self):
+    since = "2026-12-17T10:00:00Z"
+    self.assertEqual(self.wait(self.passing(*bp_sync.REQUIRED), since=since), "timeout")
+    failed_before = {"name": "safety", "bucket": "fail", "event": "pull_request", "startedAt": self.BEFORE}
+    self.assertEqual(self.wait([failed_before, *self.passing(*bp_sync.REQUIRED, started=self.AFTER)], since=since), "pass")
+    canceled_after = {"name": "safety", "bucket": "cancel", "event": "pull_request", "startedAt": self.AFTER}
+    self.assertEqual(self.wait([canceled_after, *self.passing(*bp_sync.REQUIRED, started=self.AFTER)], since=since), "fail")
 
   def test_the_required_checks(self):
     self.assertEqual(bp_sync.REQUIRED, ("./test.sh (Linux)", "safety", "bluepilot-safety", "bluepilot-hooks"))
