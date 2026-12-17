@@ -197,6 +197,21 @@ class TrailerLightTests(_Base):
         self.assertFalse(self._send_info(lit(INFO)))
         self.assertFalse(self._send_len(with_length(LEN, 9)))
 
+  def test_session_needs_a_fresh_forward_gear(self):
+    # Drive seen, but over 300 ms ago when the stalk arrives: no session starts until a fresh gear frame does
+    self._car()
+    self._moving(True)
+    self._gear(DRIVE)
+    self._advance(300_001)
+    self._car()
+    self._moving(True)
+    self._stalk(LEFT)
+    self.assertFalse(self._session())
+    self.assertFalse(self._send_info(lit(INFO)))
+    self._gear(DRIVE)
+    self.assertTrue(self._session())
+    self.assertTrue(self._send_info(lit(INFO)))
+
   def test_no_lit_copy_before_gear_seen(self):
     self._car()
     self._moving(True)

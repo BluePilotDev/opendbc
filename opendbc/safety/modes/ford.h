@@ -222,12 +222,13 @@ static void ford_trlr_update_session(void) {
   }
 }
 
-// the session, with its end's grace, while the stalk and the gear keep coming
+// the session, with its end's grace, while the stalk and the gear keep coming. The bit is checked by every caller:
+// ford_trlr_tx_443/227 before a changed copy, and ford_trlr_held only once one of those has set the hold
 static bool ford_trlr_session_on(void) {
   const bool in_grace = !safety.ford_trlr_ending ||
                         (safety_get_ts_elapsed(safety_ts, safety.ford_trlr_end_ts) < FORD_TRLR_END_GRACE_US);
   const bool inputs = ford_trlr_fresh(true, safety.ford_turn_stalk_ts, FORD_TRLR_INPUT_FRESH_US) && ford_trlr_gear_fresh();
-  return safety_setup.ford_trailer_light && safety.ford_trlr_active && in_grace && inputs;
+  return safety.ford_trlr_active && in_grace && inputs;
 }
 
 // a changed copy: in a session, spaced from the last
@@ -626,11 +627,11 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
   }
 
   // BluePilot: the trailer-light relay, toward the camera side only (TX lists: bus 2)
-  if (msg->addr == FORD_TrailerInfo_FD1) {
-    tx = tx && ford_trlr_tx_443(msg);
+  if ((msg->addr == FORD_TrailerInfo_FD1) && !ford_trlr_tx_443(msg)) {
+    tx = false;
   }
-  if (msg->addr == FORD_APIM_Request_1_FD1) {
-    tx = tx && ford_trlr_tx_227(msg);
+  if ((msg->addr == FORD_APIM_Request_1_FD1) && !ford_trlr_tx_227(msg)) {
+    tx = false;
   }
 
   return tx;
