@@ -320,7 +320,7 @@ def bot_reviews(pr: str) -> list[dict]:
 
 def review_of(pr: str, head: str, integration: str) -> str | None:
   heads = (marker(head, integration), marker(head, integration, True))
-  return next((c["body"] for c in bot_reviews(pr) if c["body"].split("\n", 1)[0] in heads), None)
+  return next((c["body"] for c in reversed(bot_reviews(pr)) if c["body"].split("\n", 1)[0] in heads), None)
 
 
 def wait_checks(pr: str, head: str, minutes: int = 50, since: str = "") -> str:
@@ -540,7 +540,7 @@ def review_prompt(git: Git, prompt: str, r: dict, max_lines: int = 600, max_byte
 
 
 def post(path: str) -> int:
-  """Post the review job's text on the PR it was asked for, replacing the App's earlier review comments there."""
+  """Post the review job's text on the PR it was asked for, as a new comment: the earlier reviews stay, and the newest one of a head and base counts."""
   r = json.loads(os.environ["REVIEW"])
   on, head, integration = str(r["on"]), str(r["head"]), str(r["integration"])
   if not (on.isdigit() and len(head) == 40 and len(integration) == 40):
@@ -552,10 +552,7 @@ def post(path: str) -> int:
     incomplete = json.loads(Path(path).with_name("review.json").read_text())["incomplete"] is not False
   except (OSError, ValueError, KeyError, TypeError):
     incomplete = True
-  old = bot_reviews(on)
   gh("pr", "comment", on, "-R", REPO, "--body", f"{marker(head, integration, incomplete)}\n{text}" + (f"\n\n{INCOMPLETE}" if incomplete else ""))
-  for c in old:
-    gh("api", "-X", "DELETE", f"repos/{REPO}/issues/comments/{c['id']}")
   return 0
 
 
