@@ -27,16 +27,19 @@ blind-spot monitoring off ("Trailer_Tow_Off": on the known limit above, or on a 
 So with the bit set, a side whose monitoring status isn't On reads as occupied, which holds lane changes toward it, and
 carStateBP says monitoring is off for the driver's alert (blind_spot_off, carstate_ext.py).
 
-Any CAN FD Ford can turn it on, for a factory Trailer Side View or one enabled with FORScan; it was driven on an
-F-150 Lightning. The 16-byte Fords (TRON) and the CAN Fords are left out: their frames are another layout, and the
-panda's RX checks on these frames would stop openpilot engaging there.
+It is offered on the Fords whose own 0x443, 0x227 and 0x5A come on bus 0 (TRAILER_LIGHT_CARS), with an automatic
+transmission, for a factory Trailer Side View or one enabled with FORScan; it was driven on an F-150 Lightning and a
+2021-23 F-150. With the bit set the panda RX-checks all three frames, so on a Ford that lacks one openpilot couldn't
+engage: comma's public drive data has no 0x443 from the Mustang Mach-E or the 2023+ Escape, and a manual sends no 0x5A.
+The 16-byte Fords (TRON) and the CAN Fords are left out too: their frames are another layout.
 """
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanData
-from opendbc.car.ford.values import FordFlags
+from opendbc.car.ford.values import CAR, FordFlags
 from opendbc.sunnypilot.car.ford.bluepilot.published import published_bool
 
 GearShifter = structs.CarState.GearShifter
+TransmissionType = structs.CarParams.TransmissionType
 
 # Safety param bit (ford.h FORD_PARAM_BP_TRAILER_LIGHT): without it the panda refuses every copy and adds nothing
 FORD_SAFETY_BP_TRAILER_LIGHT = 0x2000
@@ -48,7 +51,9 @@ TRAILER_LIGHT_PARAMS: dict[str, bool] = {
 # the car-init setting behind the safety bit
 STARTUP_PARAMS = {"BPTrailerLightSideView": False}
 
-# the trucks it has been driven on
+# the Fords whose logs show the car's own 0x443, 0x227 and 0x5A on bus 0, each at its rate (comma's public drive data,
+# and the two trucks it was driven on); the panda RX-checks all three with the bit set
+TRAILER_LIGHT_CARS = (CAR.FORD_F_150_MK14, CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_RANGER_MK2)
 
 # blind-spot monitoring status (SodLeft_D_Stat / SodRight_D_Stat): only On watches the lane; the truck sends
 # Trailer_Tow_Off (1) when it takes a trailer as too short or removed while moving
@@ -73,8 +78,11 @@ END_GEARS = (GearShifter.park, GearShifter.reverse)
 
 
 def apply_trailer_light_safety_param(CP, params_dict: dict) -> None:
-  """Called from setup_interfaces at car init: the safety bit, on a CAN FD Ford (not TRON) with the setting on."""
+  """Called from setup_interfaces at car init: the safety bit, with the setting on, on a CAN FD Ford (not TRON) in
+  TRAILER_LIGHT_CARS with an automatic (its 0x5A)."""
   if CP.brand != "ford" or not CP.flags & FordFlags.CANFD or CP.flags & FordFlags.TRON:
+    return
+  if CP.carFingerprint not in TRAILER_LIGHT_CARS or CP.transmissionType != TransmissionType.automatic:
     return
   if all(params_dict.get(key, default) in (True, 1, b"1", "1") for key, default in STARTUP_PARAMS.items()):
     CP.safetyConfigs[-1].safetyParam |= FORD_SAFETY_BP_TRAILER_LIGHT

@@ -12,7 +12,8 @@ from opendbc.car.ford.values import CAR, FordFlags, FordSafetyFlags
 from opendbc.car.structs import CarParams
 from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.sunnypilot.car.ford.bluepilot.trailer_light import (APIM_REQUEST_1, FORD_SAFETY_BP_TRAILER_LIGHT, MIN_GAP_FRAMES,
-                                                                 TRAILER_INFO, TRAILER_LENGTH, TrailerLight, TrailerLightFrames,
+                                                                 TRAILER_INFO, TRAILER_LENGTH, TRAILER_LIGHT_CARS, TrailerLight,
+                                                                 TrailerLightFrames,
                                                                  apply_trailer_light_safety_param, with_length, with_light)
 
 GearShifter = structs.CarState.GearShifter
@@ -78,8 +79,10 @@ class TestHelpers(unittest.TestCase):
 
 
 class TestStartupBit(unittest.TestCase):
-  def bit(self, params_dict, flags=CANFD, brand="ford", car=CAR.FORD_F_150_LIGHTNING_MK1):
-    CP = CarParams(brand=brand, carFingerprint=car, flags=flags, safetyConfigs=[CarParams.SafetyConfig()])
+  def bit(self, params_dict, flags=CANFD, brand="ford", car=CAR.FORD_F_150_LIGHTNING_MK1,
+          transmission=CarParams.TransmissionType.automatic):
+    CP = CarParams(brand=brand, carFingerprint=car, flags=flags, transmissionType=transmission,
+                   safetyConfigs=[CarParams.SafetyConfig()])
     apply_trailer_light_safety_param(CP, params_dict)
     return bool(CP.safetyConfigs[-1].safetyParam & FORD_SAFETY_BP_TRAILER_LIGHT)
 
@@ -91,15 +94,25 @@ class TestStartupBit(unittest.TestCase):
     for on in (None, False, 0, b"0", "0", b""):
       self.assertFalse(self.bit({} if on is None else {"BPTrailerLightSideView": on}))
 
-  def test_every_can_fd_ford(self):
+  def test_only_fords_that_send_the_frames(self):
+    # with the bit, the panda RX-checks 0x443, 0x227 and 0x5A: a Ford without one couldn't engage (no 0x443 from the
+    # Mustang Mach-E or the 2023+ Escape in comma's public drive data)
     on = {"BPTrailerLightSideView": True}
     for car in CAR:
       with self.subTest(car=car):
         flags = int(car.config.flags)
-        expected = bool(flags & FordFlags.CANFD) and not flags & FordFlags.TRON
+        expected = car in TRAILER_LIGHT_CARS and bool(flags & FordFlags.CANFD) and not flags & FordFlags.TRON
         self.assertEqual(self.bit(on, flags=flags, car=car), expected)
-    self.assertTrue(self.bit(on, flags=int(CAR.FORD_F_150_MK14.config.flags), car=CAR.FORD_F_150_MK14))
-    self.assertTrue(self.bit(on, flags=int(CAR.FORD_RANGER_MK2.config.flags), car=CAR.FORD_RANGER_MK2))
+    for car in (CAR.FORD_F_150_MK14, CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_RANGER_MK2):
+      self.assertTrue(self.bit(on, flags=int(car.config.flags), car=car))
+    for car in (CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_ESCAPE_MK4_5):
+      self.assertFalse(self.bit(on, flags=int(car.config.flags), car=car))
+
+  def test_not_a_manual(self):
+    # a manual sends no Gear_Shift_by_Wire_FD1 (0x5A), which the panda RX-checks with the bit
+    on = {"BPTrailerLightSideView": True}
+    self.assertFalse(self.bit(on, car=CAR.FORD_RANGER_MK2, flags=int(CAR.FORD_RANGER_MK2.config.flags),
+                              transmission=CarParams.TransmissionType.manual))
 
   def test_not_other_layouts(self):
     on = {"BPTrailerLightSideView": True}
@@ -488,11 +501,8 @@ class TestBlindSpotGuard(unittest.TestCase):
     self.assertTrue(ret.leftBlindspot)
     self.assertNotIn("blindSpotMonitoringOff", bp)
 
-  def test_every_can_fd_ford(self):
-    for car in CAR:
-      flags = int(car.config.flags)
-      if not flags & CANFD or flags & int(FordFlags.TRON):
-        continue
+  def test_every_ford_it_is_offered_on(self):
+    for car in TRAILER_LIGHT_CARS:
       with self.subTest(car=car):
         ret, bp = self.harness(car=car)(left=(self.OFF, 0), right=(self.ON, 0))
         self.assertEqual((ret.leftBlindspot, ret.rightBlindspot), (True, False))
