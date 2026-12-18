@@ -90,6 +90,8 @@ int mutation_get_active_mutant(void);
 """)
 
 ffi.cdef("extern SafetyCopy safety_a; extern SafetyCopy safety_b; extern bool safety_redundancy_fault; extern uint32_t ignition_can_cnt;")
+# BluePilot: the flag the 16-byte F-150 ignition sets, which ignition_can_reset leaves set
+ffi.cdef("extern bool ignition_can_only;")
 
 # cffi builds these from the C sources at load time, so there is nothing to check statically
 LibSafety = Any
