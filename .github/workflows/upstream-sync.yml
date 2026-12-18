@@ -8,9 +8,13 @@
 #
 # A comment `@bluepilot-sync review` on the sync PR or a resolve PR, from someone with write access, posts a fresh review of
 # the PR as it stands, and a resolve PR gets one review when it is opened. Neither ever merges, and neither checks out or runs
-# the PR's code: both run the default branch's .github only. Three jobs, so the review (a model reading upstream diffs) never
-# shares a runner with the App's write token:
-#   sync   - App token: the mirror, the branches, the PRs; or the checks on a review request. Never runs the model.
+# the PR's code: both run the default branch's .github only. The `bp-full` PRs here belong to BluePilotDev/bluepilot's bpx sync
+# (its step 1: `sync/bp-sunnypilot-pin` or a hand resolve on `sync/resolve-bp-full`), and events here never reach that repo: for
+# those, the same comment or a newly opened hand resolve is passed on to it as a `bpx-sync-review` dispatch that carries only the
+# comment ID or the PR number, and bpx sync checks everything again and posts the review. Three jobs, so the review (a model
+# reading upstream diffs) never shares a runner with the App's write token:
+#   sync   - App token: the mirror, the branches, the PRs; or the checks on a review request, and the dispatch to bpx sync
+#            (an App token for BluePilotDev/bluepilot). Never runs the model.
 #   review - the review token only, no App token: bp_sync.py puts every diff in the prompt, and the model gets no tools at
 #            all, so it can read nothing on the runner (the token included). It writes the review text and whether its
 #            prompt was cut (a truncated diff or a file left out: such a review can't clear a merge) to an artifact.
@@ -23,7 +27,9 @@ on:
   workflow_dispatch:
   issue_comment:  # runs the default branch's copy of this file
     types: [created]
-  pull_request_target:  # the default branch's copy too; the checkout below is the default branch, never the PR
+  # the PR's base branch's copy: bp-opendbc's, or bp-full's for a bpx sync resolve (so that one is passed on only once bp-full
+  # has this file); the checkout below is that branch, never the PR
+  pull_request_target:
     types: [opened]
 
 permissions: {}
@@ -47,7 +53,8 @@ jobs:
     if: >-
       github.repository == 'ford-op/opendbc' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '@bluepilot-sync review')) ||
-      (github.event_name == 'pull_request_target' && github.event.pull_request.head.ref == 'sync/resolve-bp-opendbc'))
+      (github.event_name == 'pull_request_target' &&
+      (github.event.pull_request.head.ref == 'sync/resolve-bp-opendbc' || github.event.pull_request.head.ref == 'sync/resolve-bp-full')))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -64,6 +71,15 @@ jobs:
       with:
         app-id: ${{ secrets.SYNC_APP_ID }}
         private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+    # a review request or an opened hand resolve on a bp-full PR is passed on to bpx sync: a second token, for that one dispatch
+    - uses: actions/create-github-app-token@v2
+      id: bpx
+      if: github.event_name == 'issue_comment' || github.event_name == 'pull_request_target'
+      with:
+        app-id: ${{ secrets.SYNC_APP_ID }}
+        private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+        owner: BluePilotDev
+        repositories: bluepilot
     # history and trees only (merge-tree fetches the few file contents it needs), and the working tree is just .github.
     # Pushes use the App token's URL.
     - uses: actions/checkout@v7
@@ -76,6 +92,7 @@ jobs:
       id: run
       env:
         GH_TOKEN: ${{ steps.app.outputs.token }}
+        BPX_TOKEN: ${{ steps.bpx.outputs.token }}  # empty on a nightly run
         SYNC_ASSIGNEES: ${{ vars.SYNC_ASSIGNEES }}  # comma-separated logins; empty assigns nobody
       run: python3 .github/bp_sync.py ${{ (github.event_name == 'issue_comment' || github.event_name == 'pull_request_target') && 'request' || 'sync' }}
 
