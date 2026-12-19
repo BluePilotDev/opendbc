@@ -80,6 +80,7 @@ jobs:
         private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
         owner: BluePilotDev
         repositories: bluepilot
+        permission-contents: write  # all a repository_dispatch needs
     # history and trees only (merge-tree fetches the few file contents it needs), and the working tree is just .github.
     # Pushes use the App token's URL.
     - uses: actions/checkout@v7
