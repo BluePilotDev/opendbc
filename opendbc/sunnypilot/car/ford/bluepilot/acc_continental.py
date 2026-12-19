@@ -28,6 +28,11 @@ EXPLORER_SHORTFALL_V = 0.3
 # residual torque release gate and moving cancel pulse
 EXPLORER_BRAKE_RELEASE_TORQUE = 20.0   # Nm (BrakeSnData_4 0x07D BrkTot_Tq_Actl) floor for clean brake release
 EXPLORER_BRAKE_RELEASE_TIMEOUT = 0.8   # s bounded timeout if torque sensor stays high while brake_at_min is True
+EXPLORER_MOVING_FLOOR_MIN_SPEED = 1.0  # m/s: moving speed threshold for downhill bleed and release
+EXPLORER_RELEASE_BLEED_MARGIN = 0.35   # m/s^2: target above a_meas while waiting for ABS to bleed <= 20 Nm on downhills
+EXPLORER_MILD_RELEASE_DWELL = 0.16     # s (8 frames at 50 Hz): floor-drop dwell when accel < 0 (anti-SET- chatter)
+EXPLORER_PROPULSION_SAT_ACCEL = -0.45  # m/s^2: near MIN_GAS (-0.50) saturation where waiting 0.70 s adds unbraked lag
+EXPLORER_PROPULSION_SAT_MIN_TIME = 0.15  # s: shortened propulsion wait when accel <= -0.45 and PrplTqMnSat=1
 EXPLORER_CANCEL_PULSE_FRAMES = 6       # 50 Hz frames (0.12 s) max cancel pulse to clear stuck moving brake torque
 EXPLORER_CANCEL_PULSE_MARGIN = 0.6     # m/s^2 above measured accel commanded during cancel pulse
 EXPLORER_CANCEL_PULSE_MIN_SPEED = 0.5  # m/s: never fire cancel pulse at or near standstill
@@ -100,6 +105,7 @@ class AccCommandExplorer:
     self.propulsion_time = 0.0
     self.brake_above_frames = 0
     self.brake_release_wait = 0.0
+    self.mild_release_dwell = 0.0
     self.brake_unanswered_time = 0.0
     self.cancel_pulse_frames = 0
     self.cancel_pulse_spent = False
@@ -166,13 +172,13 @@ class AccCommandExplorer:
     return CarControllerParams.INACTIVE_GAS, pulse_accel, True, False, False
 
   def _update_brake_latch(self, accel: float, v_ego: float, accel_meas: float, accel_meas_valid: bool,
-                          brake_torque: float | None, feedback: dict, is_coasting: bool) -> None:
+                          brake_torque: float | None, feedback: dict, is_coasting: bool) -> bool:
     below_coasting = (not accel_meas_valid or accel < accel_meas) and accel < np.interp(v_ego, _VLE_COAST_BP, EXPLORER_COAST_V)
     if self.cancel_pulse_frames:
       if below_coasting:  # A new braking request interrupts the pulse immediately.
         self.cancel_pulse_frames = 0
         self.brake_request = True
-      return
+      return False
 
     if accel > _VLE_SHORTFALL_HOLD_ACCEL:
       self.time_since_accel_request = 0.0
@@ -181,45 +187,62 @@ class AccCommandExplorer:
 
     torque_at_floor = feedback["brake_at_min"] and (brake_torque is None or brake_torque <= EXPLORER_BRAKE_RELEASE_TORQUE)
     if not self.brake_request:
+      self.mild_release_dwell = 0.0
       if self.time_since_accel_request < _VLE_SHORTFALL_HOLD_TIME:
         self.shortfall = 0.0
       elif accel_meas_valid:
         self.shortfall = max(0.0, self.shortfall + (accel_meas - accel - _VLE_SHORTFALL_OFFSET) * self.dt)
       pos_accel_gate = not (accel_meas_valid and accel_meas > EXPLORER_BRAKE_ONSET_POS_ACCEL and accel > EXPLORER_BRAKE_ONSET_MILD_REQ)
-      propulsion_at_min = feedback["propulsion_at_min"] and self.propulsion_time >= np.interp(
-        v_ego, _VLE_PROPULSION_MIN_TIME_BP, _VLE_PROPULSION_MIN_TIME_V)
+      propulsion_min_time = float(np.interp(v_ego, _VLE_PROPULSION_MIN_TIME_BP, _VLE_PROPULSION_MIN_TIME_V))
+      if accel <= EXPLORER_PROPULSION_SAT_ACCEL:
+        propulsion_min_time = min(propulsion_min_time, EXPLORER_PROPULSION_SAT_MIN_TIME)
+      propulsion_at_min = feedback["propulsion_at_min"] and self.propulsion_time >= propulsion_min_time - self.dt / 2
       rearmed = self.low_for >= EXPLORER_REARM_TIME - self.dt / 2  # require 0.1 s low bits before re-latching
       if below_coasting and pos_accel_gate and (propulsion_at_min or self.shortfall >= EXPLORER_SHORTFALL_V) and rearmed:
         self.brake_request = True
         self.cancel_pulse_spent = False
-      return
+      return False
 
     # 0x213 measured accel lags ~200 ms: while ABS is still actively braking and setpoint still asks for braking,
     # do not start a release from the lagging gap
     want_release = (accel_meas_valid and accel > accel_meas + _VLE_BRAKE_RELEASE_MARGIN
                     and not (feedback["brake_active"] and accel < 0.0))
-    # No braking wanted (setpoint >= 0) and none delivered, or Coast Downhills coasting: release (at the floor)
-    want_release = want_release or (accel >= 0.0 and (torque_at_floor or is_coasting))
+    # No braking wanted (setpoint >= 0) while moving or at floor / Coast Downhills coasting: begin clean release bleed
+    want_release = want_release or (accel >= 0.0 and (v_ego > EXPLORER_MOVING_FLOOR_MIN_SPEED or torque_at_floor or is_coasting))
+    if want_release and accel < 0.0:
+      self.mild_release_dwell = min(self.mild_release_dwell + self.dt, EXPLORER_MILD_RELEASE_DWELL)
+    else:
+      self.mild_release_dwell = 0.0
     self.brake_release_wait = self.brake_release_wait + self.dt if (want_release and feedback["brake_at_min"]) else 0.0
     release_timed_out = self.brake_release_wait >= EXPLORER_BRAKE_RELEASE_TIMEOUT - self.dt / 2
     stuck_above = self.brake_above_frames * self.dt >= _VLE_BRAKE_ABOVE_MEASURED_TIME - self.dt / 2
-    if want_release and (torque_at_floor or release_timed_out or stuck_above):
+    floor_ready = torque_at_floor and (accel >= 0.0 or self.mild_release_dwell >= EXPLORER_MILD_RELEASE_DWELL - self.dt / 2)
+    if want_release and (floor_ready or release_timed_out or stuck_above):
       self.reset()
       self.low_for = 0.0
+      return False
+    return want_release
 
   def _step_active_braking(self, accel: float, v_ego: float, accel_meas: float, accel_meas_valid: bool,
                            brake_min: float, brake_just_latched: bool, brake_active: bool,
-                           stop_active: bool) -> tuple[float, float, bool, bool, bool]:
+                           stop_active: bool, want_release: bool = False) -> tuple[float, float, bool, bool, bool]:
     gas = CarControllerParams.INACTIVE_GAS
     if brake_just_latched:
       # Start the same ramp at measured acceleration when braking begins.
       self.brake_accel = max(accel_meas, accel) if accel_meas_valid else accel
       self.brake_release_wait = 0.0
+      self.mild_release_dwell = 0.0
       self.brake_unanswered_time = 0.0
 
-    fall_rate = EXPLORER_BRAKE_FALL_EMERGENCY_RATE if accel < EXPLORER_BRAKE_FALL_EMERGENCY_ACCEL else EXPLORER_BRAKE_FALL_RATE
+    brake_target = accel
+    if not brake_just_latched and want_release and accel_meas_valid and v_ego > EXPLORER_MOVING_FLOOR_MIN_SPEED:
+      # Command strictly above measured accel while waiting for Continental ABS to bleed <= 20 Nm on steep downhills
+      # (0.35 m/s^2 stays strictly below _VLE_BRAKE_ABOVE_MEASURED = 0.70 m/s^2).
+      brake_target = min(max(accel, accel_meas + EXPLORER_RELEASE_BLEED_MARGIN), CarControllerParams.ACCEL_MAX)
+
+    fall_rate = EXPLORER_BRAKE_FALL_EMERGENCY_RATE if brake_target < EXPLORER_BRAKE_FALL_EMERGENCY_ACCEL else EXPLORER_BRAKE_FALL_RATE
     rise_rate = float(np.interp(v_ego, _VLE_BRAKE_RISE_BP, _VLE_BRAKE_RISE_V))
-    request = rate_limit(accel, self.brake_accel, -fall_rate * self.dt, rise_rate * self.dt)
+    request = rate_limit(brake_target, self.brake_accel, -fall_rate * self.dt, rise_rate * self.dt)
     self.brake_accel = float(np.clip(request, brake_min, CarControllerParams.ACCEL_MAX))
     self.brake_above_frames = (self.brake_above_frames + 1
                                if (accel_meas_valid and self.brake_accel > accel_meas + _VLE_BRAKE_ABOVE_MEASURED) else 0)
@@ -358,12 +381,12 @@ class AccCommandExplorer:
       self.launch = False
 
     was_braking = self.brake_request
-    self._update_brake_latch(accel, v_ego, accel_meas, accel_meas_valid, brake_torque, feedback, is_coasting)
+    want_release = self._update_brake_latch(accel, v_ego, accel_meas, accel_meas_valid, brake_torque, feedback, is_coasting)
     if self.cancel_pulse_frames:
       return self._cancel_pulse(accel, accel_meas, accel_meas_valid, brake_min)
     if self.brake_request:
       return self._step_active_braking(accel, v_ego, accel_meas, accel_meas_valid, brake_min,
-                                       not was_braking, feedback["brake_active"], stop_active)
+                                       not was_braking, feedback["brake_active"], stop_active, want_release=want_release)
 
     self.low_for = min(self.low_for + self.dt, EXPLORER_REARM_TIME)  # all brake bits low on this frame
     if not self.launch and stop_active and not feedback["brake_active"] and v_ego <= _VLE_LAUNCH_END_SPEED:

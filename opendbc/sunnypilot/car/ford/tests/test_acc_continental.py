@@ -115,3 +115,58 @@ class TestContinentalAcc(unittest.TestCase):
             gas = cmd.update(True, 1.5, 0.1, False, False, _feedback())[0]
             self.assertAlmostEqual(gas - previous, 0.04)
           self.assertGreater(gas, 0.7)
+
+  def test_downhill_release_bleeds_above_measured_accel(self):
+    # On steep downhills, while want_release waits for Continental ABS torque to bleed <= 20 Nm,
+    # AccBrkTot_A_Rq must slew above measured accel toward a_meas + 0.35 (strictly below a_meas + 0.70)
+    # instead of stalling at accel = +0.01 m/s^2 where ABS holds ~200 Nm against gravity until timeout.
+    cmd = _ready(rolling=True)
+    for _ in range(10):
+      _, _, decel, _, _ = cmd.update(True, -0.25, 23., False, False,
+                                     _feedback(accel=-0.20, propulsion_at_min=True, brake_active=True,
+                                               brake_at_min=False, brake_torque=200.))
+    self.assertTrue(decel)
+    brk_cmds = []
+    for _ in range(15):
+      _, brk_a, decel, _, _ = cmd.update(True, 0.01, 23., False, False,
+                                         _feedback(accel=-0.10, brake_active=True, brake_at_min=True, brake_torque=180.))
+      self.assertTrue(decel)
+      brk_cmds.append(brk_a)
+    self.assertGreater(brk_cmds[-1], 0.20)
+    self.assertLess(brk_cmds[-1], -0.10 + 0.65)
+    # Once torque bleeds <= 20 Nm, D=1 drops cleanly on the next frame
+    self.assertFalse(cmd.update(True, 0.01, 23., False, False,
+                                _feedback(accel=-0.10, brake_active=False, brake_at_min=True, brake_torque=15.))[2])
+
+  def test_mild_release_dwell_and_min_gas_saturation_latch(self):
+    # (a) Brief (< 0.16 s) negative-accel mild-release dip during multi-tap SET- stays latched (no brake-light chatter)
+    # (b) Sustained (>= 0.16 s) negative-accel dip at <= 20 Nm still releases cleanly
+    # (c) Real release (accel >= 0.0) drops immediately on <= 20 Nm floor
+    # (d) At MIN_GAS saturation (accel <= -0.45) with PrplTqMnSat=1, D=1 re-latches within 0.15 s (not 0.70 s)
+    cmd = _ready(rolling=True)
+    for _ in range(10):
+      _, _, decel, _, _ = cmd.update(True, -0.45, 25., False, False,
+                                     _feedback(accel=-0.30, propulsion_at_min=True, brake_active=True,
+                                               brake_at_min=False, brake_torque=80.))
+    self.assertTrue(decel)
+    # 5 frames (0.10 s < 0.16 s) at accel=-0.15, a_meas=-0.40, tq=0 must stay latched
+    for _ in range(5):
+      _, _, decel, _, _ = cmd.update(True, -0.15, 25., False, False,
+                                     _feedback(accel=-0.40, propulsion_at_min=True, brake_active=False,
+                                               brake_at_min=True, brake_torque=0.))
+      self.assertTrue(decel)
+    # Real release (accel >= 0.0) drops immediately on <= 20 Nm floor
+    _, _, decel, _, _ = cmd.update(True, 0.05, 25., False, False,
+                                   _feedback(accel=-0.30, brake_active=False, brake_at_min=True, brake_torque=0.))
+    self.assertFalse(decel)
+    # Re-request -0.48 m/s^2 with PrplTqMnSat=1: must latch within 0.20 s (10 frames), not 0.70 s (35 frames)
+    latched_at = None
+    for i in range(15):
+      _, _, decel, _, _ = cmd.update(True, -0.48, 25., False, False,
+                                     _feedback(accel=-0.30, propulsion_at_min=True, brake_active=False,
+                                               brake_at_min=True, brake_torque=0.))
+      if decel:
+        latched_at = i
+        break
+    self.assertIsNotNone(latched_at)
+    self.assertLessEqual(latched_at, 10)
