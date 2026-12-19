@@ -163,11 +163,12 @@ class TestDelphiMrr16HzAndTracker(unittest.TestCase):
     self.ri = RadarInterface(CP, structs.CarParamsSP())
     self.t = 0
 
-  def send_scan(self, scan_full: int, detections: list[tuple[float, float, float]], v_ego: float | None = None):
+  def send_scan(self, scan_full: int, detections: list[tuple[float, float, float]], v_ego: float | None = None, qf: int = 3):
     scan_mod = scan_full & 0b11
     msgs = [self.packer.make_can_msg("MRR_Header_InformationDetections", self.bus, {"CAN_SCAN_INDEX": scan_full})]
     if v_ego is not None:
-      msgs.append(self.pt_packer.make_can_msg("BrakeSysFeatures", self.main_bus, {"Veh_V_ActlBrk": v_ego * CV.MS_TO_KPH}))
+      msgs.append(self.pt_packer.make_can_msg("BrakeSysFeatures", self.main_bus,
+                                              {"Veh_V_ActlBrk": v_ego * CV.MS_TO_KPH, "VehVActlBrk_D_Qf": qf}))
     for idx in range(1, 65):
       vals = {f"CAN_SCAN_INDEX_2LSB_{idx:02d}": scan_mod}
       if idx <= len(detections):
@@ -180,9 +181,9 @@ class TestDelphiMrr16HzAndTracker(unittest.TestCase):
     self.t += 30_000_000
     return self.ri.update([(self.t, [CanData(a, bytes(d), b) for a, d, b in msgs])])
 
-  def send_pair(self, pair: int, short_dets=(), long_dets=(), v_ego: float | None = None):
-    self.assertIsNone(self.send_scan(pair * 2, list(short_dets), v_ego=v_ego))
-    rd = self.send_scan(pair * 2 + 1, list(long_dets), v_ego=v_ego)
+  def send_pair(self, pair: int, short_dets=(), long_dets=(), v_ego: float | None = None, qf: int = 3):
+    self.assertIsNone(self.send_scan(pair * 2, list(short_dets), v_ego=v_ego, qf=qf))
+    rd = self.send_scan(pair * 2 + 1, list(long_dets), v_ego=v_ego, qf=qf)
     assert rd is not None
     return rd
 
@@ -255,6 +256,34 @@ class TestDelphiMrr16HzAndTracker(unittest.TestCase):
     for p in range(DELPHI_MRR_CONFIRM):
       rd = self.send_pair(p, long_dets=[(50.0, 0.0, 0.0), (57.0, 0.0, 0.0)], v_ego=0.0)
     self.assertEqual(len(rd.points), 2)
+
+  def test_tentative_track_expires_at_confirm_of_deadline(self):
+    # Tentative track with 2/4 hits (hit on scan 4, age == CONFIRM_OF) must expire before scan 5
+    # rather than surviving and falsely confirming on a 3rd hit outside the 3-of-4 window.
+    for p, dets in ((0, [(50.0, 0.0, 0.0)]), (1, []), (2, []), (3, [(50.0, 0.0, 0.0)])):
+      rd = self.send_pair(p, long_dets=dets)
+      self.assertEqual(len(rd.points), 0)
+    rd5 = self.send_pair(4, long_dets=[(50.0, 0.0, 0.0)])
+    self.assertEqual(len(rd5.points), 0)
+
+  def test_v_ego_requires_valid_qf_and_expires_when_stale(self):
+    # Invalid quality flag (Qf != 3) must keep v_ego None and never enable moving long-vehicle merge
+    for p in range(DELPHI_MRR_CONFIRM):
+      rd = self.send_pair(p, long_dets=[(50.0, 0.0, 0.0), (56.5, 0.0, 0.0)], v_ego=25.0, qf=1)
+    self.assertIsNone(self.ri.rcp.v_ego)
+    self.assertEqual(len(rd.points), 2)
+
+    # Fresh valid 0x415 (Qf == 3) enables v_ego and merges moving semi-truck reflections into 1 track
+    for p in range(DELPHI_MRR_CONFIRM, DELPHI_MRR_CONFIRM + 3):
+      rd = self.send_pair(p, long_dets=[(50.0, 0.0, 0.0), (56.5, 0.0, 0.0)], v_ego=25.0, qf=3)
+    self.assertAlmostEqual(self.ri.rcp.v_ego, 25.0, places=2)
+    self.assertEqual(len(rd.points), 1)
+    self.assertAlmostEqual(rd.points[0].dRel, 50.0, delta=0.5)
+
+    # Drop 0x415 for > 0.20 s (4 pairs = 0.24 s): v_ego expires back to None
+    for p in range(DELPHI_MRR_CONFIRM + 3, DELPHI_MRR_CONFIRM + 8):
+      self.send_pair(p, long_dets=[(50.0, 0.0, 0.0)], v_ego=None)
+    self.assertIsNone(self.ri.rcp.v_ego)
 
   def test_reverse_freeze_resets_tracker_with_monotonic_ids(self):
     for p in range(DELPHI_MRR_CONFIRM):

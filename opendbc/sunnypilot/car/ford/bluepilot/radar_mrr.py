@@ -35,6 +35,7 @@ DELPHI_MRR_MAX_DELTA_SCANS = 8   # scans (0.24 s), cap on predicted gap across d
 DELPHI_MRR_CONFIRM = 3           # scan pairs (0.18 s at 16.67 Hz) required to confirm a new track
 DELPHI_MRR_CONFIRM_OF = 4        # scan-pair window (0.24 s) to reach DELPHI_MRR_CONFIRM hits
 DELPHI_MRR_COAST = 5             # scan pairs (0.30 s at 16.67 Hz) a confirmed track coasts through dropouts
+DELPHI_MRR_SPEED_MAX_AGE_NS = 200_000_000  # ns (0.20 s): max BrakeSysFeatures (0x415) age for moving long-vehicle merge
 
 
 def _measure(label: np.ndarray, d: np.ndarray, y: np.ndarray, v: np.ndarray, m: int):
@@ -134,9 +135,9 @@ class ClassicMrrObjectTracker:
       self.age, self.hits = np.concatenate((self.age, ones)), np.concatenate((self.hits, ones))
       self.miss = np.concatenate((self.miss, ones - 1))
 
+    # Confirmed tracks coast COAST pairs; tentative tracks expire once age reaches CONFIRM_OF unconfirmed
     confirmed = self.hits >= self.CONFIRM
-    keep = np.where(confirmed, self.miss <= self.COAST, (self.age < self.CONFIRM_OF) | ((self.age == self.CONFIRM_OF) & (self.miss == 0)))
-    keep &= confirmed | (self.age <= self.CONFIRM_OF)
+    keep = np.where(confirmed, self.miss <= self.COAST, self.age < self.CONFIRM_OF)
 
     # Merge duplicate tracks: confirmed beats tentative and oldest trackId survives
     order = np.where(keep)[0]
@@ -170,17 +171,28 @@ class ClassicMrrObjectTracker:
 
 
 class DelphiMrrCanParser(CANParser):
-  """CANParser for Classic CAN Delphi MRR that also taps optional BrakeSysFeatures (main bus) for ego speed."""
+  """CANParser for Classic CAN Delphi MRR that also taps optional BrakeSysFeatures (0x415) on main bus for ego speed."""
   def __init__(self, CP, messages: list[tuple[str | int, float]]):
     super().__init__(RADAR.DELPHI_MRR, messages, CanBus(CP).radar)
     self._pt_rcp = CANParser(DBC[CP.carFingerprint][Bus.pt], [("BrakeSysFeatures", float("nan"))], CanBus(CP).main)
+    self._latest_ts = 0
     self.v_ego: float | None = None
 
   def update(self, strings, sendcan: bool = False):
+    if strings and not isinstance(strings[0], (list, tuple)):
+      strings = [strings]
     self._pt_rcp.update(strings)
-    if self._pt_rcp.ts_nanos["BrakeSysFeatures"]["Veh_V_ActlBrk"] > 0:
+    updated = super().update(strings, sendcan=sendcan)
+    if strings:
+      self._latest_ts = max(self._latest_ts, max(int(t) for t, _ in strings))
+    ts_speed = int(self._pt_rcp.ts_nanos["BrakeSysFeatures"]["Veh_V_ActlBrk"])
+    qf = int(self._pt_rcp.vl["BrakeSysFeatures"]["VehVActlBrk_D_Qf"])
+    fresh = ts_speed > 0 and (self._latest_ts == 0 or (self._latest_ts - ts_speed) <= DELPHI_MRR_SPEED_MAX_AGE_NS)
+    if fresh and qf == 3:
       self.v_ego = float(self._pt_rcp.vl["BrakeSysFeatures"]["Veh_V_ActlBrk"] * CV.KPH_TO_MS)
-    return super().update(strings, sendcan=sendcan)
+    else:
+      self.v_ego = None
+    return updated
 
 
 def create_delphi_mrr_radar_can_parser(CP, msg_count: int) -> CANParser:
