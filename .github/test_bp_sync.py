@@ -353,10 +353,12 @@ class FakeGh:
   def __init__(self, open_prs=None, merged=(), comments=None, view=None, head="", checks=None, labels=(), body=""):
     self.open, self.merged, self.comments = dict(open_prs or {}), list(merged), comments or {}
     self.view, self.head, self.checks, self.labels, self.calls = view or {}, head, checks or [], list(labels), []
-    self.body = body
+    self.body, self.envs = body, {}
 
-  def __call__(self, *args: str, check: bool = True) -> str:
+  def __call__(self, *args: str, check: bool = True, env: dict | None = None) -> str:
     self.calls.append(args)
+    if env is not None:
+      self.envs[args] = env
     a = list(args)
     if a[:2] == ["pr", "list"]:
       return self.open.get(a[a.index("--head") + 1], "") if a[a.index("--state") + 1] == "open" else "\n".join(self.merged)
@@ -382,6 +384,91 @@ class FakeGh:
 def outputs(path: str) -> dict:
   """The step outputs bp_sync.output() wrote: key<<delimiter, value, delimiter."""
   return {k: v for k, _, v in re.findall(r"^(\w+)<<(\w+)\n(.*?)\n\2$", Path(path).read_text(), flags=re.M | re.S)}
+
+
+class TestRequestJob(unittest.TestCase):
+  """request() with GitHub stubbed. Step 1 of BluePilotDev/bluepilot's bpx sync keeps PRs into bp-full here, and events in this
+  repo never reach that repo: a review request or an opened hand resolve on those PRs is passed on as a dispatch, and only that."""
+  SYNC = {"baseRefName": "bp-opendbc", "headRefName": "master", "isCrossRepository": False, "state": "OPEN"}
+  STEP1 = {"baseRefName": "bp-full", "headRefName": "sync/bp-sunnypilot-pin", "isCrossRepository": False, "state": "OPEN"}
+  DISPATCH = ("api", "-X", "POST", "repos/BluePilotDev/bluepilot/dispatches", "-f", "event_type=bpx-sync-review")
+
+  def setUp(self):
+    tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(tmp.cleanup)
+    self.event, self.out = os.path.join(tmp.name, "event.json"), os.path.join(tmp.name, "out")
+
+  def request(self, event: dict, view: dict | None = None, permission: str = "write", token: str = "bpx-tok") -> tuple[FakeGh, dict]:
+    Path(self.event).write_text(json.dumps(event))
+    Path(self.out).write_text("")
+    fake = FakeGh(view=view or self.SYNC)
+    with mock.patch.multiple(bp_sync, gh=fake, gh_api=lambda path, q: (permission, True), remote_branch=lambda g, b: "a" * 40,
+                             review_inputs=lambda *a, **k: {"files": []}, Git=mock.Mock()), \
+         mock.patch.dict(os.environ, {"GITHUB_EVENT_PATH": self.event, "GITHUB_OUTPUT": self.out, "BPX_TOKEN": token}):
+      self.assertEqual(bp_sync.request(), 0)
+    return fake, outputs(self.out)
+
+  def comment(self, body: str = "@bluepilot-sync review") -> dict:
+    return {"comment": {"body": body, "user": {"login": "someone"}, "id": 77}, "issue": {"number": 140, "pull_request": {}}}
+
+  def opened(self, **change) -> dict:
+    return {"pull_request": {"number": 141, "head": {"ref": "sync/resolve-bp-full", "repo": {"full_name": bp_sync.REPO}},
+                             "base": {"ref": "bp-full"}, "user": {"login": "m"}, **change}}
+
+  def test_a_request_on_a_bp_full_sync_or_resolve_pr_is_passed_on_with_the_other_token(self):
+    for head in ("sync/bp-sunnypilot-pin", "sync/resolve-bp-full"):
+      with self.subTest(head=head):
+        fake, out = self.request(self.comment(), {**self.STEP1, "headRefName": head})
+        self.assertEqual(fake.did(*self.DISPATCH), [(*self.DISPATCH, "-f", "client_payload[comment]=77")])
+        self.assertEqual(fake.envs[fake.did(*self.DISPATCH)[0]]["GH_TOKEN"], "bpx-tok")
+        self.assertEqual(out, {})
+        self.assertEqual(len(fake.calls), 2)  # the PR view and the dispatch: no reaction, no review here
+
+  def test_a_request_on_a_bp_full_pr_from_anyone_else_or_another_text_or_pr_is_not_passed_on(self):
+    for body, perm, view in (("@bluepilot-sync review", "read", self.STEP1), ("@bluepilot-sync review", "", self.STEP1),
+                             ("@bluepilot-sync review please", "admin", self.STEP1),
+                             ("@bluepilot-sync review", "admin", {**self.STEP1, "headRefName": "feature"}),
+                             ("@bluepilot-sync review", "admin", {**self.STEP1, "baseRefName": "bp-7.1"}),
+                             ("@bluepilot-sync review", "admin", {**self.STEP1, "isCrossRepository": True}),
+                             ("@bluepilot-sync review", "admin", {**self.STEP1, "state": "CLOSED"})):
+      with self.subTest(body=body, perm=perm, view=view):
+        fake, out = self.request(self.comment(body), view, perm)
+        self.assertFalse(fake.did("api", "-X", "POST"))
+        self.assertEqual(out, {})
+
+  def test_this_jobs_own_sync_pr_keeps_its_own_review_and_passes_nothing_on(self):
+    fake, out = self.request(self.comment(), self.SYNC)
+    self.assertTrue(fake.did("api", "-X", "POST", f"repos/{bp_sync.REPO}/issues/comments/77/reactions"))
+    self.assertEqual(json.loads(out["review"])["on"], "140")
+    self.assertFalse(fake.did(*self.DISPATCH))
+
+  def test_an_opened_bp_full_hand_resolve_is_passed_on(self):
+    fake, out = self.request(self.opened())
+    self.assertEqual(fake.did(*self.DISPATCH), [(*self.DISPATCH, "-f", "client_payload[pr]=141")])
+    self.assertEqual(fake.envs[fake.did(*self.DISPATCH)[0]]["GH_TOKEN"], "bpx-tok")
+    self.assertEqual(out, {})
+
+  def test_a_bot_fork_or_other_opened_pr_is_not_passed_on(self):
+    pr = self.opened()["pull_request"]
+    for change in ({"user": {"login": bp_sync.BOT_LOGIN}}, {"head": {**pr["head"], "ref": "sync/bp-sunnypilot-pin"}},
+                   {"head": {**pr["head"], "repo": {"full_name": "fork/opendbc"}}}, {"head": {**pr["head"], "repo": None}},
+                   {"base": {"ref": "bp-opendbc"}}):
+      with self.subTest(change=change):
+        fake, out = self.request(self.opened(**change))
+        self.assertFalse(fake.did(*self.DISPATCH))
+        self.assertEqual(out, {})
+
+  def test_this_jobs_own_opened_resolve_is_reviewed_here(self):
+    fake, out = self.request(self.opened(head={"ref": "sync/resolve-bp-opendbc", "repo": {"full_name": bp_sync.REPO}}, base={"ref": "bp-opendbc"}))
+    self.assertEqual(json.loads(out["review"])["on"], "141")
+    self.assertFalse(fake.did(*self.DISPATCH))
+
+  def test_without_the_token_nothing_is_passed_on(self):
+    for event, view in ((self.comment(), self.STEP1), (self.opened(), None)):
+      with self.subTest(event=event):
+        fake, out = self.request(event, view, token="")
+        self.assertFalse(fake.did("api", "-X", "POST"))
+        self.assertEqual(out, {})
 
 
 class TestSyncJob(unittest.TestCase):

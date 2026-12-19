@@ -6,7 +6,8 @@ U = sunnypilot/opendbc master (fast-forwarded onto `master`), I = the `bp-opendb
 job never builds, rebuilds or merges that branch, and never merges the sync PR while it exists. The sync PR merges on green
 unless the review says "Do not merge" (or the review is missing and files overlap). The tests: .github/test_bp_sync.py.
 usage: bp_sync.py sync | request | review-prompt <prompt file> <flag file> | post <review file> | merge   (env: see upstream-sync.yml)
-`request` serves both a review request comment and a resolve PR being opened."""
+`request` serves both a review request comment and a resolve PR being opened, and passes both on to BluePilotDev/bluepilot for
+bpx sync's step 1 PRs into bp-full."""
 import json
 import os
 import re
@@ -20,6 +21,9 @@ from pathlib import Path
 REPO = os.environ.get("GITHUB_REPOSITORY", "ford-op/opendbc")
 UPSTREAM_URL = "https://github.com/sunnypilot/opendbc.git"
 MIRROR, INTEGRATION, RESOLVE = "master", "bp-opendbc", "sync/resolve-bp-opendbc"
+# BluePilotDev/bluepilot's bpx sync keeps its step 1 PRs here: its pointer branch or its hand resolve into bp-full. Events in this
+# repo never reach that repo, so a review request or an opened hand resolve on those PRs is passed on to it (forward())
+BPX_REPO, BP_FULL, BP_FULL_HEADS = "BluePilotDev/bluepilot", "bp-full", ("sync/bp-sunnypilot-pin", "sync/resolve-bp-full")
 # bp-opendbc's required checks, mirrored from its ruleset (the App can't read it; keep in sync if that list changes)
 REQUIRED = ("./test.sh (Linux)", "safety", "bluepilot-safety", "bluepilot-hooks")
 BOT_LOGIN = "bluepilot-sync[bot]"
@@ -104,17 +108,17 @@ def hold_reason(overlap: bool, review: str | None) -> str:
   return ""
 
 
-def request_allowed(body: str, permission: str, pr: dict) -> bool:
-  """A review request counts only as the exact comment, from someone with write access, on this repo's open sync or resolve PR."""
+def request_allowed(body: str, permission: str, pr: dict, base: str = INTEGRATION, heads: tuple = (MIRROR, RESOLVE)) -> bool:
+  """A review request counts only as the exact comment, from someone with write access, on this repo's open sync or resolve PR
+  (by default this job's; with base and heads, bpx sync's step 1 PRs)."""
   return (body.strip() == REQUEST and permission in ("admin", "maintain", "write") and pr.get("state") == "OPEN"
-          and pr.get("baseRefName") == INTEGRATION and pr.get("headRefName") in (MIRROR, RESOLVE)
-          and pr.get("isCrossRepository") is False)
+          and pr.get("baseRefName") == base and pr.get("headRefName") in heads and pr.get("isCrossRepository") is False)
 
 
-def opened_allowed(pr: dict) -> bool:
+def opened_allowed(pr: dict, base: str = INTEGRATION, head: str = RESOLVE) -> bool:
   """A PR opened from this repo's resolve branch into bp-opendbc is reviewed once, at open. Only people who can push here can
   open one from this repo's branch."""
-  return (pr["head"].get("repo") or {}).get("full_name") == REPO and pr["head"]["ref"] == RESOLVE and pr["base"]["ref"] == INTEGRATION
+  return (pr["head"].get("repo") or {}).get("full_name") == REPO and pr["head"]["ref"] == head and pr["base"]["ref"] == base
 
 
 def overlap(git: Git, base: str, up: str, integration: str) -> list[str]:
@@ -226,8 +230,8 @@ def now() -> str:
 
 # --- the job: everything below talks to GitHub ---
 
-def gh(*args: str, check: bool = True) -> str:
-  return subprocess.run(["gh", *args], check=check, stdout=subprocess.PIPE, text=True).stdout.strip()
+def gh(*args: str, check: bool = True, env: dict | None = None) -> str:
+  return subprocess.run(["gh", *args], check=check, stdout=subprocess.PIPE, text=True, env=env).stdout.strip()
 
 
 def gh_api(path: str, query: str) -> tuple[str, bool]:
@@ -425,13 +429,30 @@ def sync(git: Git | None = None) -> int:
   return 0
 
 
+def forward(key: str, value: object) -> int:
+  """Pass a step 1 review request (key comment) or an opened hand resolve (key pr) on to bpx sync, by its ID only, with the
+  BluePilotDev token (BPX_TOKEN). This job does nothing else with it: bpx sync reads the comment and the PR from GitHub itself
+  and checks everything again."""
+  token = os.environ.get("BPX_TOKEN", "")
+  if not token:
+    print(f"not passed on to {BPX_REPO}: BPX_TOKEN is empty")
+    return 0
+  gh("api", "-X", "POST", f"repos/{BPX_REPO}/dispatches", "-f", "event_type=bpx-sync-review", "-f", f"client_payload[{key}]={value}",
+     env={**os.environ, "GH_TOKEN": token})
+  print(f"passed on to {BPX_REPO}: {key} {value}")
+  return 0
+
+
 def request() -> int:
   """A fresh review of a PR as it stands now (its head merged with the current base), for `@bluepilot-sync review` on the sync or
   the resolve PR from someone with write access, or for a resolve PR being opened. Never merges anything. A comment from anyone
   else, or on another PR, does nothing. Reads only the event and git: the PR's code is never checked out or run."""
   event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
   if "comment" not in event:  # pull_request_target, opened
-    if not opened_allowed(event["pull_request"]):
+    pr = event["pull_request"]
+    if not opened_allowed(pr):
+      if opened_allowed(pr, BP_FULL, BP_FULL_HEADS[1]) and pr["user"]["login"] != BOT_LOGIN:  # the job's own resolve: its run reviews it
+        return forward("pr", pr["number"])
       print("not a resolve PR from this repo")
       return 0
     num, head_ref = str(event["pull_request"]["number"]), RESOLVE
@@ -444,6 +465,8 @@ def request() -> int:
     permission, _ = gh_api(f"repos/{REPO}/collaborators/{comment['user']['login']}/permission", ".permission")
     view = json.loads(gh("pr", "view", num, "-R", REPO, "--json", "baseRefName,headRefName,isCrossRepository,state"))
     if not request_allowed(comment["body"], permission, view):
+      if request_allowed(comment["body"], permission, view, BP_FULL, BP_FULL_HEADS):
+        return forward("comment", comment["id"])
       print(f"ignored: #{num} isn't this repo's open sync or resolve PR, or {comment['user']['login']} can't write here")
       return 0
     gh("api", "-X", "POST", f"repos/{REPO}/issues/comments/{comment['id']}/reactions", "-f", "content=eyes")
