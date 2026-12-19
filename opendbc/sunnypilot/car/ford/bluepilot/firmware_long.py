@@ -1,4 +1,5 @@
 """BluePilot's opt-in Ford ACC sender. The host must select it at startup and while driving."""
+import math
 import numpy as np
 
 from opendbc.car import rate_limit, structs
@@ -13,6 +14,22 @@ from opendbc.sunnypilot.car.ford.bluepilot.published import published_bool
 FORD_FLAG_BP_FIRMWARE_LONG = 64  # CarParams.flags
 FORD_VEONEER_LONG_CARS = (CAR.FORD_F_150_MK14, CAR.FORD_F_150_LIGHTNING_MK1)
 FORD_CONTINENTAL_VLE_CARS = (CAR.FORD_EXPLORER_MK6, CAR.FORD_ESCAPE_MK4, CAR.FORD_BRONCO_SPORT_MK1, CAR.FORD_MAVERICK_MK1)
+
+ACC_TARGET_SPEED_MAX = 255.5  # km/h: top of AccVeh_V_Trg (9 bits of 0.5 km/h)
+ACC_TARGET_SPEED_FALLBACK_MAX = 145.0  # km/h: matches opendbc.car.interfaces.V_CRUISE_MAX
+ACC_TARGET_SPEED_UNSET_KPH = 255.0  # km/h: openpilot V_CRUISE_UNSET sentinel carried in hudControl.setSpeed
+ACC_TARGET_SPEED_UNSET_TOL = 0.01  # km/h: absorbs float32 round-trip (70.833336 m/s * 3.6 = 255.00001)
+ACC_TARGET_SPEED_STEP = 0.5  # km/h per 50 Hz ACCDATA frame (one wire step)
+
+
+def normalize_hud_set_speed_kph(set_speed_ms: float | None) -> float | None:
+  """Convert hudControl.setSpeed (m/s) to a finite valid km/h target, or None if unset/invalid (<=0, NaN, inf, ~255)."""
+  if set_speed_ms is None or not math.isfinite(set_speed_ms):
+    return None
+  kph = float(set_speed_ms) * CV.MS_TO_KPH
+  if kph <= 0.0 or abs(kph - ACC_TARGET_SPEED_UNSET_KPH) < ACC_TARGET_SPEED_UNSET_TOL:
+    return None
+  return float(np.clip(kph, 0.0, ACC_TARGET_SPEED_MAX))
 
 
 def apply_ford_firmware_long_params(CP: structs.CarParams, params: dict) -> None:
@@ -63,17 +80,47 @@ class FirmwareLongitudinal:
     self.resume = AutoResumeExt(CP)
     self.explorer = CP.carFingerprint == CAR.FORD_EXPLORER_MK6
     self.last_target: float | None = None
+    self._was_engaged = False
+    self._saw_can_valid = False
 
-  def target_speed(self, CC, braking: bool) -> float:
+  def target_speed(self, CC, CS, braking: bool) -> float:
+    set_kph = normalize_hud_set_speed_kph(CC.hudControl.setSpeed)
+    v_ego = CS.out.vEgo
+    ego_kph = float(np.clip(float(v_ego) * CV.MS_TO_KPH, 0.0, ACC_TARGET_SPEED_FALLBACK_MAX)) if math.isfinite(v_ego) else None
+    plan_speed = CC.actuators.speed
+    plan_kph = (float(np.clip(float(plan_speed) * CV.MS_TO_KPH, 0.0, ACC_TARGET_SPEED_MAX))
+                if (math.isfinite(plan_speed) and plan_speed >= 0.0) else None)
+
+    if CS.out.canValid:
+      self._saw_can_valid = True
+    pcm_engaged = bool(CS.acc_feedback["cruise_active"]) if CS.out.canValid else (None if self._saw_can_valid else False)
+    protected = bool(CC.longActive or pcm_engaged is True or (pcm_engaged is None and self._was_engaged))
+
+    if not protected:
+      self._was_engaged = False
+      self.last_target = None
+      if set_kph is not None:
+        return set_kph
+      return ego_kph if ego_kph is not None else 0.0
+
+    self._was_engaged = True
+    if self.last_target is None and set_kph is None and ego_kph is not None:
+      self.last_target = ego_kph
+
     # The Explorer keeps the set speed while accelerating behind a lead.
-    speed = CC.hudControl.setSpeed
-    if CC.hudControl.leadVisible and not (self.explorer and not braking and CC.actuators.accel > 0.1):
-      speed = min(speed, CC.actuators.speed)
-    target = float(np.clip(speed * CV.MS_TO_KPH, 0., 255.5))
-    if CC.longActive and self.last_target is not None:
-      # One signal step (0.5 km/h) per ACCDATA frame within an engagement.
-      target = rate_limit(target, self.last_target, -0.5, 0.5)
-    self.last_target = target if CC.longActive else None
+    following = CC.hudControl.leadVisible and (plan_kph is not None) and not (
+      CC.longActive and self.explorer and not braking and CC.actuators.accel > 0.1)
+    if set_kph is not None:
+      target = min(set_kph, plan_kph) if following else set_kph
+    else:
+      # Invalid/unset active setpoint: never drift upward toward 255 km/h; still honor a lower valid following plan.
+      base = self.last_target if self.last_target is not None else 0.0
+      target = min(base, plan_kph) if following else base
+    target = float(np.clip(target, 0.0, ACC_TARGET_SPEED_MAX))
+    if self.last_target is not None:
+      # One signal step (0.5 km/h) per ACCDATA frame while engagement or PCM cruise override stays active.
+      target = rate_limit(target, self.last_target, -ACC_TARGET_SPEED_STEP, ACC_TARGET_SPEED_STEP)
+    self.last_target = target
     return target
 
   def update(self, CC, CC_SP, CS, stopping: bool, accel_due_to_pitch: float):
@@ -84,4 +131,4 @@ class FirmwareLongitudinal:
     else:
       gas, accel, brake, stop = self.command.update(*args, is_coasting=coasting(CC_SP))
       precharge = brake
-    return accel, gas, brake, precharge, stop, resume, self.target_speed(CC, brake)
+    return accel, gas, brake, precharge, stop, resume, self.target_speed(CC, CS, brake)

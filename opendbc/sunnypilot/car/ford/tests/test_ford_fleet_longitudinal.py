@@ -1,12 +1,17 @@
 """Opt-in Ford ACC, from the host settings and received CAN to the outgoing ACCDATA."""
+import math
 import unittest
+
+import numpy as np
 
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, gen_empty_fingerprint, structs
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.interface import CarInterface
 from opendbc.car.ford.values import CAR, DBC, CarControllerParams
 from opendbc.car.interfaces import V_CRUISE_MAX
+from opendbc.sunnypilot.car.ford.bluepilot.firmware_long import normalize_hud_set_speed_kph
 from opendbc.sunnypilot.car.interfaces import setup_interfaces
 
 ENABLED = {"ford_firmware_long": "1"}
@@ -114,3 +119,66 @@ class TestFleetParams(unittest.TestCase):
           acc, _ = _send(ci, live)
           self.assertEqual(acc["AccVeh_V_Trg"], V_CRUISE_MAX)
           self.assertEqual(acc["AccPrpl_A_Pred"], CarControllerParams.INACTIVE_GAS)
+
+  def test_normalize_hud_set_speed_rejects_unset_and_invalid_values(self):
+    unset_f32 = float(np.float32(255.0 * CV.KPH_TO_MS))
+    for bad in (None, 0.0, -5.0, math.nan, math.inf, -math.inf, 255.0 * CV.KPH_TO_MS, unset_f32):
+      self.assertIsNone(normalize_hud_set_speed_kph(bad))
+    self.assertAlmostEqual(normalize_hud_set_speed_kph(75.5 * CV.KPH_TO_MS), 75.5, places=3)
+    self.assertAlmostEqual(normalize_hud_set_speed_kph(254.0 * CV.KPH_TO_MS), 254.0, places=3)
+
+  def test_target_ignores_unset_255_and_protects_pcm_override(self):
+    unset_ms = float(np.float32(255.0 * CV.KPH_TO_MS))
+    for car in (CAR.FORD_EXPLORER_MK6, CAR.FORD_F_150_MK14):
+      with self.subTest(car=car):
+        ci = _interface(car, ENABLED)
+        can = CanBus(ci.CP)
+        packer = CANPacker(DBC[car][Bus.pt])
+        for i in range(2):
+          ci.update([((i + 1) * 20_000_000, [
+            packer.make_can_msg("BrakeSysFeatures", can.main, {"Veh_V_ActlBrk": 73.83, "VehVActlBrk_No_Cnt": i}),
+          ])])
+
+        # Disengaged with V_CRUISE_UNSET (255 km/h): wire target tracks bounded v_ego (~74.0), never 255.0
+        dis, _ = _send(ci, ENABLED, speed=unset_ms, active=False)
+        self.assertAlmostEqual(dis["AccVeh_V_Trg"], 74.0, places=3)
+
+        # First active frame still carrying V_CRUISE_UNSET seeds from bounded v_ego, never 255.0
+        first, _ = _send(ci, ENABLED, speed=unset_ms, active=True)
+        self.assertAlmostEqual(first["AccVeh_V_Trg"], 74.0, places=3)
+
+        # Valid 75.64 km/h setpoint arrives: slews smoothly at <= 0.5 km/h per frame without any 255 km/h sweep
+        seq = [_send(ci, ENABLED, speed=75.6392 * CV.KPH_TO_MS, active=True)[0]["AccVeh_V_Trg"] for _ in range(5)]
+        self.assertEqual(seq[0], 74.5)
+        self.assertEqual(seq[-1], 75.5)
+
+        # Mid-engagement transient unset/NaN setpoint never jumps upward; still honors a lower following plan
+        held, _ = _send(ci, ENABLED, speed=unset_ms, active=True)
+        self.assertEqual(held["AccVeh_V_Trg"], 75.5)
+        follow, _ = _send(ci, ENABLED, speed=math.nan, lead=True, accel=0.0, active=True)
+        self.assertEqual(follow["AccVeh_V_Trg"], 75.0)
+
+        # Overspeed ego clamps fallback to V_CRUISE_MAX when first active frame is unset
+        ci2 = _interface(car, ENABLED)
+        for i in range(2):
+          ci2.update([((i + 1) * 20_000_000, [
+            packer.make_can_msg("BrakeSysFeatures", can.main, {"Veh_V_ActlBrk": 165.0, "VehVActlBrk_No_Cnt": i}),
+          ])])
+        clamped, _ = _send(ci2, ENABLED, speed=unset_ms, active=True)
+        self.assertAlmostEqual(clamped["AccVeh_V_Trg"], float(V_CRUISE_MAX), places=3)
+
+    # PCM cruise override (longActive=False while cruise_active=True) and uncertain CAN stay rate-limited
+    ci = _interface(CAR.FORD_EXPLORER_MK6, ENABLED)
+    ci.update([(20_000_000, [])])
+    ci.CS.out.canValid = True
+    ci.CS.acc_feedback["cruise_active"] = True
+    self.assertEqual(_send(ci, ENABLED, speed=100.0 * CV.KPH_TO_MS, active=True)[0]["AccVeh_V_Trg"], 100.0)
+    # Gas override: longActive=False, PCM cruise still active -> slews +0.5, NOT jumping straight to 110.0
+    self.assertEqual(_send(ci, ENABLED, speed=110.0 * CV.KPH_TO_MS, active=False)[0]["AccVeh_V_Trg"], 100.5)
+    # Temporary CAN-invalid glitch after engagement -> stays rate-limited
+    ci.CS.out.canValid = False
+    self.assertEqual(_send(ci, ENABLED, speed=120.0 * CV.KPH_TO_MS, active=False)[0]["AccVeh_V_Trg"], 101.0)
+    # Confirmed disengaged -> resets cleanly to new setpoint
+    ci.CS.out.canValid = True
+    ci.CS.acc_feedback["cruise_active"] = False
+    self.assertEqual(_send(ci, ENABLED, speed=120.0 * CV.KPH_TO_MS, active=False)[0]["AccVeh_V_Trg"], 120.0)
