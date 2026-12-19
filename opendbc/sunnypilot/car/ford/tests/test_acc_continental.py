@@ -53,10 +53,10 @@ class TestContinentalAcc(unittest.TestCase):
 
   def test_brake_onset_and_precharge(self):
     cmd = _ready()
-    # 0.75 m/s² shortfall reaches 0.3 m/s in 20 frames at 50 Hz.
-    for _ in range(19):
-      self.assertFalse(cmd.update(True, -0.8, 25., False, False, _feedback())[2])
-    _, brake, decel, _, precharge = cmd.update(True, -0.8, 25., False, False, _feedback())
+    # Above the MIN_GAS clamp threshold (-0.60), 0.45 m/s² shortfall reaches 0.3 m/s in 34 frames at 50 Hz.
+    for _ in range(33):
+      self.assertFalse(cmd.update(True, -0.5, 25., False, False, _feedback())[2])
+    _, brake, decel, _, precharge = cmd.update(True, -0.5, 25., False, False, _feedback())
     self.assertTrue(decel)
     self.assertAlmostEqual(brake, -0.07)
     self.assertFalse(precharge)
@@ -170,3 +170,55 @@ class TestContinentalAcc(unittest.TestCase):
         break
     self.assertIsNotNone(latched_at)
     self.assertLessEqual(latched_at, 10)
+
+  def test_uphill_min_gas_clamp_onset(self):
+    # Uphill MIN_GAS clamp lag (0000004f--3 Ep #3): on a +3% grade where gravity + engine braking already yield
+    # a_meas = -0.47 m/s^2, PCM keeps PrplTqMnSat=0 even while accel ramps -0.46 -> -1.08 and AccPrpl_A_Rq is
+    # hard-clamped at MIN_GAS (-0.50). D=1 must latch smoothly within ~0.15 s past -0.60 m/s^2 with a real
+    # decel deficit (>= 0.10 m/s^2) instead of waiting ~0.70 s for 0.30 m/s shortfall and snapping into P=1.
+    cmd = _ready(rolling=True)
+    latched_at = None
+    latched_req = None
+    latched_precharge = None
+    crossed_60_at = None
+    for i in range(40):
+      req = max(-1.08, -0.46 - 0.02 * i)
+      if crossed_60_at is None and req <= -0.60:
+        crossed_60_at = i
+      gas, _, decel, _, precharge = cmd.update(True, req, 22., False, False, _feedback(accel=-0.47))
+      if decel:
+        latched_at = i
+        latched_req = req
+        latched_precharge = precharge
+        self.assertEqual(gas, CarControllerParams.INACTIVE_GAS)
+        break
+    self.assertIsNotNone(latched_at)
+    self.assertIsNotNone(crossed_60_at)
+    self.assertLessEqual(latched_at - crossed_60_at, 8)
+    self.assertGreater(latched_req, -0.80)
+    self.assertFalse(latched_precharge)
+
+    # Exact float boundary: accel = -0.60, a_meas = -0.50 (-0.50 - (-0.60) = 0.09999999999999998) latches in ~0.15 s
+    cmd_edge = _ready(rolling=True)
+    edge_latched = next((i for i in range(15) if cmd_edge.update(True, -0.60, 22., False, False, _feedback(accel=-0.50))[2]), None)
+    self.assertIsNotNone(edge_latched)
+    self.assertLessEqual(edge_latched, 8)
+
+    # Uphill gentle / gravity-covered decel and sub-margin dips must NOT latch D=1
+    for req, a_meas in ((-0.35, -0.45), (-0.65, -0.70), (-0.55, -0.47), (-0.60, -0.55)):
+      with self.subTest(req=req, a_meas=a_meas):
+        cmd_no = _ready(rolling=True)
+        for _ in range(30):
+          self.assertFalse(cmd_no.update(True, req, 22., False, False, _feedback(accel=a_meas))[2])
+
+    # Brief (< 0.14 s) dip to -0.70 followed by recovery to -0.40 resets timer and must NOT latch
+    cmd_dip = _ready(rolling=True)
+    for req in ([-0.70] * 5 + [-0.40] * 5 + [-0.70] * 5):
+      self.assertFalse(cmd_dip.update(True, req, 22., False, False, _feedback(accel=-0.47))[2])
+
+    # Invalid 0x213 accel (Fault +17.905 / zero-frame -17.9) must NOT trigger MIN_GAS saturation latch
+    for bad_accel in (17.905, -17.9):
+      with self.subTest(bad_accel=bad_accel):
+        cmd_bad = _ready(rolling=True)
+        for _ in range(15):
+          self.assertFalse(cmd_bad.update(True, -0.80, 22., False, False, _feedback(accel=bad_accel))[2])
