@@ -33,6 +33,8 @@ EXPLORER_RELEASE_BLEED_MARGIN = 0.35   # m/s^2: target above a_meas while waitin
 EXPLORER_MILD_RELEASE_DWELL = 0.16     # s (8 frames at 50 Hz): floor-drop dwell when accel < 0 (anti-SET- chatter)
 EXPLORER_PROPULSION_SAT_ACCEL = -0.45  # m/s^2: near MIN_GAS (-0.50) saturation where waiting 0.70 s adds unbraked lag
 EXPLORER_PROPULSION_SAT_MIN_TIME = 0.15  # s: shortened propulsion wait when accel <= -0.45 and PrplTqMnSat=1
+EXPLORER_MIN_GAS_SAT_ACCEL = -0.60     # m/s^2: 0.10 below MIN_GAS (-0.50), impossible for AccPrpl_A_Rq to command
+EXPLORER_MIN_GAS_SAT_MARGIN = 0.10     # m/s^2: required (a_meas - accel) deficit proving gravity isn't already covering accel
 EXPLORER_CANCEL_PULSE_FRAMES = 6       # 50 Hz frames (0.12 s) max cancel pulse to clear stuck moving brake torque
 EXPLORER_CANCEL_PULSE_MARGIN = 0.6     # m/s^2 above measured accel commanded during cancel pulse
 EXPLORER_CANCEL_PULSE_MIN_SPEED = 0.5  # m/s: never fire cancel pulse at or near standstill
@@ -103,6 +105,7 @@ class AccCommandExplorer:
     self.brake_request = False
     self.shortfall = 0.0
     self.propulsion_time = 0.0
+    self.min_gas_sat_time = 0.0
     self.brake_above_frames = 0
     self.brake_release_wait = 0.0
     self.mild_release_dwell = 0.0
@@ -145,6 +148,7 @@ class AccCommandExplorer:
       if not standstill:  # standstill cleared: count 0.30 s exit grace
         self.override_launch_exit_time += self.dt
       self.propulsion_time = 0.0
+      self.min_gas_sat_time = 0.0
       self.low_for = min(self.low_for + self.dt, EXPLORER_REARM_TIME)
       return CarControllerParams.INACTIVE_GAS, 0.0, False, False, False
     self._reset_override_launch()  # guard expired or firmer braking requested: resume normal stopping
@@ -167,6 +171,7 @@ class AccCommandExplorer:
     self.cancel_pulse_frames -= 1
     self.low_for = 0.0
     self.propulsion_time = 0.0
+    self.min_gas_sat_time = 0.0
     pulse_ref = (accel_meas + EXPLORER_CANCEL_PULSE_MARGIN) if accel_meas_valid else EXPLORER_CANCEL_PULSE_MARGIN
     pulse_accel = float(np.clip(max(accel, pulse_ref), brake_min, CarControllerParams.ACCEL_MAX))
     return CarControllerParams.INACTIVE_GAS, pulse_accel, True, False, False
@@ -175,6 +180,7 @@ class AccCommandExplorer:
                           brake_torque: float | None, feedback: dict, is_coasting: bool) -> bool:
     below_coasting = (not accel_meas_valid or accel < accel_meas) and accel < np.interp(v_ego, _VLE_COAST_BP, EXPLORER_COAST_V)
     if self.cancel_pulse_frames:
+      self.min_gas_sat_time = 0.0
       if below_coasting:  # A new braking request interrupts the pulse immediately.
         self.cancel_pulse_frames = 0
         self.brake_request = True
@@ -197,9 +203,18 @@ class AccCommandExplorer:
       if accel <= EXPLORER_PROPULSION_SAT_ACCEL:
         propulsion_min_time = min(propulsion_min_time, EXPLORER_PROPULSION_SAT_MIN_TIME)
       propulsion_at_min = feedback["propulsion_at_min"] and self.propulsion_time >= propulsion_min_time - self.dt / 2
+      # Uphill MIN_GAS clamp saturation: AccPrpl_A_Rq is hard-clamped at MIN_GAS (-0.50 m/s^2), so on uphill grades
+      # where gravity + coasting hold ~-0.45..-0.50 m/s^2 the PCM keeps PrplTqMnSat=0 even while accel demands <= -0.60.
+      # Latch D=1 once accel <= -0.60 with >= 0.10 m/s^2 measured deficit continuously for 0.15 s.
+      min_gas_deficit = (accel_meas_valid and accel <= EXPLORER_MIN_GAS_SAT_ACCEL
+                         and accel_meas - accel >= EXPLORER_MIN_GAS_SAT_MARGIN - 1e-9)
+      self.min_gas_sat_time = (min(self.min_gas_sat_time + self.dt, EXPLORER_PROPULSION_SAT_MIN_TIME)
+                               if min_gas_deficit else 0.0)
+      min_gas_clamped = self.min_gas_sat_time >= EXPLORER_PROPULSION_SAT_MIN_TIME - self.dt / 2
       rearmed = self.low_for >= EXPLORER_REARM_TIME - self.dt / 2  # require 0.1 s low bits before re-latching
-      if below_coasting and pos_accel_gate and (propulsion_at_min or self.shortfall >= EXPLORER_SHORTFALL_V) and rearmed:
+      if below_coasting and pos_accel_gate and (propulsion_at_min or min_gas_clamped or self.shortfall >= EXPLORER_SHORTFALL_V) and rearmed:
         self.brake_request = True
+        self.min_gas_sat_time = 0.0
         self.cancel_pulse_spent = False
       return False
 
@@ -370,6 +385,7 @@ class AccCommandExplorer:
 
     if standstill:  # PCM standstill active: hold neutral output while waiting for resume
       self.propulsion_time = 0.0
+      self.min_gas_sat_time = 0.0
       self.cancel_pulse_frames = 0
       self._tick_override_launch_timer()
       self.low_for = min(self.low_for + self.dt, EXPLORER_REARM_TIME)
