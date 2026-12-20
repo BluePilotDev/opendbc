@@ -16,10 +16,15 @@ Bytes 8-15 of the camera's 0x3CA carry a counter and an authentication code; ope
 module steers on openpilot's unsigned LateralMotionControl2, but whether the column module honors an unsigned turn
 request is known only from the road. If it doesn't, the blinker behaves as it does without this.
 
-TRON only: the only platform the field was decoded on. Setting: BPLaneChangeBlinkerHold, from CarControlSP.params.
+Where it is sent (turn_request_supported): TRON, and the 8-byte Fords in TURN_REQUEST_CARS, the ones whose logs show
+their camera setting it. The F-150 Lightning: 21 of 21 stock BlueCruise 1.4 lane changes (2024 Lightning, three drives
+with openpilot passive) set the same bits, held 5-19 s, and the turn signal turned off 10-41 ms after the request
+cleared; 28 stalk uses without BlueCruise steering never set them. On the 8-byte frame byte 4's bits 4..1 carry no
+other signal (bluepilot_lateral can/LANE_ASSIST_DATA1.md), and bit 0, BluePilot's angle-mode flag, is kept
+(carcontroller.py). Setting: BPLaneChangeBlinkerHold, from CarControlSP.params.
 """
 from opendbc.car.can_definitions import CanData
-from opendbc.car.ford.values import FordFlags
+from opendbc.car.ford.values import CAR, FordFlags
 from opendbc.sunnypilot.car.ford.bluepilot.published import published_bool
 
 # setting: the default when the host doesn't publish it
@@ -33,9 +38,18 @@ TURN_REQUEST_MASK = 0x3 << TURN_REQUEST_SHIFT
 TURN_NONE, TURN_LEFT, TURN_RIGHT = 0, 1, 2
 
 
+# the 8-byte Fords whose logs show the camera's turn request (the docstring); TRON has it on every platform
+TURN_REQUEST_CARS = (CAR.FORD_F_150_LIGHTNING_MK1,)
+
+
+def turn_request_supported(CP) -> bool:
+  """Whether the car takes the turn request: TRON, or a car in TURN_REQUEST_CARS. The host's settings use this too."""
+  return bool(CP.flags & FordFlags.TRON) or CP.carFingerprint in TURN_REQUEST_CARS
+
+
 def turn_request(CP, CC, CC_SP) -> int:
-  """The turn request for this frame: openpilot's lane-change blinker while it steers, on TRON with the setting on."""
-  if not (CP.flags & FordFlags.TRON) or not CC.latActive:
+  """The turn request for this frame: openpilot's lane-change blinker while it steers, on a supported car with the setting on."""
+  if not turn_request_supported(CP) or not CC.latActive:
     return TURN_NONE
   if CC.leftBlinker == CC.rightBlinker:
     return TURN_NONE

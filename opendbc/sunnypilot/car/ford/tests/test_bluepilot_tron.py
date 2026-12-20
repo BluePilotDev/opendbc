@@ -52,9 +52,10 @@ def fw_answers(strategy_part: str | None, data_file: str | None) -> list:
 class Drive:
   """The truck at a steady speed in a steady curve, openpilot asking for that curve once the panda's hold is over."""
 
-  def __init__(self, car_fw: list, params: dict[str, str] | None = None, car=CAR_TRON):
+  def __init__(self, car_fw: list, params: dict[str, str] | None = None, car=CAR_TRON, camera_msg_len: int = 16):
     fingerprint = gen_empty_fingerprint()
-    fingerprint[CanBus(fingerprint=fingerprint).camera] = {0x3d6: 16, 0x186: 16}
+    # the camera's lane and ACC messages: 16 bytes on TRON, 8 on the other CAN FD Fords (car/ford/interface.py)
+    fingerprint[CanBus(fingerprint=fingerprint).camera] = {0x3d6: camera_msg_len, 0x186: camera_msg_len}
     self.CP = CarInterface.get_params(car, fingerprint, car_fw, False, False, docs=False)
     self.CP.carFw = car_fw
     self.CP_SP = CarInterface.get_params_sp(self.CP, car, fingerprint, car_fw, False, False, docs=False)
