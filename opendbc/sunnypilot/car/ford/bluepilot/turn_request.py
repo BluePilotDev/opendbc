@@ -18,10 +18,11 @@ request is known only from the road. If it doesn't, the blinker behaves as it do
 
 Where it is sent (turn_request_supported): TRON, and the 8-byte Fords in TURN_REQUEST_CARS, the ones whose logs show
 their camera setting it. The F-150 Lightning: 21 of 21 stock BlueCruise 1.4 lane changes (2024 Lightning, three drives
-with openpilot passive) set the same bits, held 5-19 s, and the turn signal turned off 10-41 ms after the request
-cleared; 28 stalk uses without BlueCruise steering never set them. On the 8-byte frame byte 4's bits 4..1 carry no
-other signal (bluepilot_lateral can/LANE_ASSIST_DATA1.md), and bit 0, BluePilot's angle-mode flag, is kept
-(carcontroller.py). Setting: BPLaneChangeBlinkerHold, from CarControlSP.params.
+with openpilot passive) set the same bits, held 5-19 s; the column's turn signal status turned off 10-41 ms after the
+request cleared in 19 of them, and 0.76 s and 1.59 s after in the other 2. 28 stalk uses without BlueCruise steering
+never set them. On the 8-byte frame byte 4's bits 4..1 carry no other signal (bluepilot_lateral
+can/LANE_ASSIST_DATA1.md), and bit 0, BluePilot's angle-mode flag, is kept (carcontroller.py). Setting:
+BPLaneChangeBlinkerHold, from CarControlSP.params.
 """
 from opendbc.car.can_definitions import CanData
 from opendbc.car.ford.values import CAR, FordFlags
