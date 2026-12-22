@@ -74,6 +74,10 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
   })
   if not enabled:
     values.update({s: stock_values[s] for s in ("TjaWarn_D_Rq", "TjaMsgTxt_D_Dsply")})
+  else:
+    # HaDsply_No_Cs = 255 - HaDsply_No_Cnt - TjaWarn_D_Rq. The camera's covers its own warning, so take the cleared
+    # warning out of it: left as is, the cluster drops its hands-free display and alarms after about a second.
+    values["HaDsply_No_Cs"] = (int(stock_values["HaDsply_No_Cs"]) + int(stock_values["TjaWarn_D_Rq"])) & 0xFF
 
   if CP.openpilotLongitudinalControl:
     values.update({
