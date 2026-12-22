@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""BluePilot: the nightly upstream sync (ford-op/bg-opendbc#18, ford-op/opendbc#136; the flow: BluePilotDev/bluepilot#699).
+"""BluePilot: the nightly upstream sync (ford-op/bg-opendbc#18, ford-op/opendbc#136, BluePilotDev/bluepilot#699).
+The flow every BluePilot sync follows: https://github.com/BluePilotDev/bluepilot/blob/bp-dev/docs/contributing/syncs.md
 
 U = sunnypilot/opendbc master (fast-forwarded onto `master`), I = the `bp-opendbc` branch. The sync PR is always `master` into
 `bp-opendbc`. A conflict waits for a maintainer, who pushes a resolve to `sync/resolve-bp-opendbc` and opens a resolve PR; the
