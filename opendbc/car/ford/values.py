@@ -63,6 +63,9 @@ class RADAR:
   DELPHI_ESR = 'ford_fusion_2018_adas'
   DELPHI_MRR = 'FORD_CADS'
   STEER_ASSIST_DATA = 'ford_lincoln_base_pt'  # BluePilot: camera's lead object as radar (sunnypilot/car/ford/bluepilot/radar_ext.py)
+  # BluePilot: the CAN FD front radar ML3T-14D049-AL on bus 1 (any CAN FD Ford that has it), with its setting on; the
+  # platforms keep STEER_ASSIST_DATA (sunnypilot/car/ford/bluepilot/radar_canfd.py)
+  DELPHI_MRR_CANFD = 'FORD_MRR_CANFD'
 
 
 class Footnote(Enum):
