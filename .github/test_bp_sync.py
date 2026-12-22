@@ -530,6 +530,14 @@ class TestSyncJob(unittest.TestCase):
     self.assertTrue(close and reopen)
     self.assertLess(fake.calls.index(close[0]), fake.calls.index(reopen[0]))
 
+  def test_an_open_pr_without_a_readable_record_reopens_the_pr(self):
+    old_base = self.r.commit([self.s], {"bp.py": "bp 1\n"})  # a person left text under the record: no earlier run may count
+    fake = FakeGh(open_prs={bp_sync.MIRROR: "5"}, body=f"old\n\n{bp_sync.checks_mark(self.u, old_base, '')}\nedited by hand\n")
+    with mock.patch.object(bp_sync, "now", lambda: "2026-12-17T10:00:00Z"):
+      self.sync(fake)
+    self.assertEqual(bp_sync.checks_record(self.edited_body(fake)), (self.u, self.i, "2026-12-17T10:00:00Z"))
+    self.assertTrue(fake.did("pr", "close", "5") and fake.did("pr", "reopen", "5"))
+
   def test_nothing_moved_keeps_the_record_and_reruns_nothing(self):
     fake = FakeGh(open_prs={bp_sync.MIRROR: "5"}, body=f"old\n\n{bp_sync.checks_mark(self.u, self.i, '2026-12-16T09:00:00Z')}\n")
     self.sync(fake)
