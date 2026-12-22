@@ -209,7 +209,10 @@ def checks_mark(head: str, integration: str, since: str) -> str:
 
 
 def checks_record(body: str) -> tuple[str, str, str] | None:
-  m = CHECKS.search(body)
+  """The record upsert_pr() writes as the body's last line, and only there: the body also carries upstream's commit subjects and
+  file names, which could hold a forged one."""
+  lines = body.rstrip().splitlines()
+  m = CHECKS.fullmatch(lines[-1]) if lines else None
   return (m[1], m[2], "" if m[3] == "-" else m[3]) if m else None
 
 
@@ -289,6 +292,8 @@ def upsert_pr(head_ref: str, title: str, body: str, head: str, integration: str)
   pr = open_pr(head_ref)
   old = gh("pr", "view", pr, "-R", REPO, "--json", "body", "-q", ".body") if pr else ""
   since, rerun = checks_since(old, head, integration, now())
+  if pr and not checks_record(old):  # an open PR's record was edited away: which base its runs saw is unknown, so run again
+    since, rerun = now(), True
   body = f"{body.rstrip()}\n\n{checks_mark(head, integration, since)}\n"
   if not pr:
     return gh("pr", "create", "-R", REPO, "--head", head_ref, "--base", INTEGRATION, "--title", title, "--body", body).rsplit("/", 1)[-1]
