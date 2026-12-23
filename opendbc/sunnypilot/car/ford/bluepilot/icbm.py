@@ -38,7 +38,8 @@ def drop_held_set_buttons(can_sends: list[CanData]) -> list[CanData]:
 
   Those frames copy whatever the driver is pressing. The driver's own frame is already on the bus, and the
   panda rejects a frame carrying Set+/Set- while controls aren't allowed, which would block a cancel sent
-  while the driver holds one of them.
+  while the driver holds one of them. The Off press that ends MADS on a TRON Ford clears them where it builds
+  its frame (mads_main_off.py).
   """
   out = []
   for msg in can_sends:
@@ -52,11 +53,16 @@ def drop_held_set_buttons(can_sends: list[CanData]) -> list[CanData]:
 
 
 def press_allowed(CC, CS) -> bool:
-  """The host's own rule for an ICBM press (sunnypilot's update_readiness), checked again on the frame being sent.
+  """Whether an ICBM press may go out on the frame being sent. Stricter than the host's rule where the request is made.
+
+  sunnypilot's update_readiness asks for openpilot engaged, no cancel, resume or override, and no cruise button under
+  the driver's finger. This adds the car's own cruise being engaged and neither pedal pressed, and counts every cruise,
+  speed limiter and gap button the car reports (DRIVER_BUTTON_SIGNALS).
 
   The request reaches the car controller a frame or more late, and CC is a cycle older than CS, so on its own the
-  request can be stale: across a disengage, with a pedal just pressed, or with a cruise button under the driver's
-  finger. The panda also rejects Set+/Set- while controls aren't allowed (ford.h)."""
+  request can be stale: across a disengage, with a pedal just pressed, or with a cruise button just pressed. For that
+  one cycle around a disengage CC itself can still read engaged, and a press can go out that the panda then drops: it
+  rejects Set+/Set- while controls aren't allowed (ford.h)."""
   cruise = CC.cruiseControl
   if not (CC.enabled and CS.out.cruiseState.enabled) or cruise.cancel or cruise.resume or cruise.override:
     return False
