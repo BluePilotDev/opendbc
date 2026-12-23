@@ -66,20 +66,27 @@ class TestHudExt(unittest.TestCase):
     self.make(canfd=True)
     self.assertEqual(self.acc_ui(published=False)["Tja_D_Stat"], 2)
 
-  def test_main_off_is_standby_while_moving(self):
-    self.make()
-    self.assertEqual(self.acc_ui(lat=False, main=False, standstill=False)["Tja_D_Stat"], 1)
-    self.make()
-    self.assertEqual(self.acc_ui(lat=False, main=False, standstill=True)["Tja_D_Stat"], 0)
-
-  def test_lane_lines_per_side_also_disengaged(self):
-    for lat, main in ((True, True), (False, True), (False, False)):
+  def test_lane_centering_status_is_the_cameras_while_not_steering(self):
+    for main, standstill in ((True, False), (False, False), (False, True)):
       self.make()
-      lines = self.step(0, lat=lat, main=main, hud_control=hud(leftLaneVisible=True))[LKAS_UI]["LaActvStats_D_Dsply"]
-      self.assertEqual(lines, 1 + 10)  # left Available, right Suppress, engaged, main on or main off alike
+      acc = self.acc_ui(lat=False, main=main, standstill=standstill, acc_stock=stock("ACCDATA_3", Tja_D_Stat=0))
+      self.assertEqual(acc["Tja_D_Stat"], 0)
+    self.make()
+    self.assertEqual(self.acc_ui(lat=False, acc_stock=stock("ACCDATA_3", Tja_D_Stat=2))["Tja_D_Stat"], 2)
+
+  def test_lane_lines_per_side_while_steering(self):
+    for main in (True, False):
+      self.make()
+      lines = self.step(0, lat=True, main=main, hud_control=hud(leftLaneVisible=True))[LKAS_UI]["LaActvStats_D_Dsply"]
+      self.assertEqual(lines, 1 + 10)  # left Available, right Suppress, main on or main off alike
     self.make()
     lines = self.step(0, hud_control=hud(leftLaneDepart=True, rightLaneVisible=True))[LKAS_UI]["LaActvStats_D_Dsply"]
     self.assertEqual(lines, 4 + 5)  # left Intervene, right Available
+
+  def test_cluster_repeats_the_cameras_lka_status_while_not_steering(self):
+    self.make()
+    ipma = self.step(0, lat=False, hud_control=hud(leftLaneVisible=True))[LKAS_UI]
+    self.assertEqual(ipma["LaActvStats_D_Dsply"], 0)  # the camera's value, not 11
 
   def test_fcw_sounds_and_camera_tja_text_is_cleared(self):
     self.make()

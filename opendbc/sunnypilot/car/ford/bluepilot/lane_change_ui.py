@@ -40,6 +40,9 @@ def apply_lane_change_safety_param(CP, params_dict: dict) -> None:
   """Called from setup_interfaces at car init: the safety bit, on a CAN FD Ford with both settings on."""
   if CP.brand != "ford" or not CP.flags & FordFlags.CANFD:
     return
+  # the 16-byte Fords (TRON): ford.h's TRON TX set has no 0x4D6, so the panda would refuse every frame sent
+  if CP.flags & FordFlags.TRON:
+    return
   if all(params_dict.get(key, default) in (True, 1, b"1", "1") for key, default in STARTUP_PARAMS.items()):
     CP.safetyConfigs[-1].safetyParam |= FORD_SAFETY_BP_LANE_CHANGE_UI
 
