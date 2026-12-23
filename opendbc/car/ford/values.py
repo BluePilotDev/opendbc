@@ -18,6 +18,8 @@ class CarControllerParams:
   ACC_CONTROL_STEP = 2  # ACCDATA, 50Hz
   LKAS_UI_STEP = 100    # IPMA_Data, 1Hz
   ACC_UI_STEP = 20      # ACCDATA_3, 5Hz
+  TJA_PRESS_FRAMES = 10
+  TJA_PRESS_STEP = 110
   BUTTONS_STEP = 5      # Steering_Data_FD1, 10Hz, but send twice as fast
 
   STEER_DRIVER_ALLOWANCE = 1.0  # Driver intervention threshold, Nm
@@ -61,6 +63,9 @@ class RADAR:
   DELPHI_ESR = 'ford_fusion_2018_adas'
   DELPHI_MRR = 'FORD_CADS'
   STEER_ASSIST_DATA = 'ford_lincoln_base_pt'  # BluePilot: camera's lead object as radar (sunnypilot/car/ford/bluepilot/radar_ext.py)
+  # BluePilot: the CAN FD front radar ML3T-14D049-AL on bus 1 (any CAN FD Ford that has it), with its setting on; the
+  # platforms keep STEER_ASSIST_DATA (sunnypilot/car/ford/bluepilot/radar_canfd.py)
+  DELPHI_MRR_CANFD = 'FORD_MRR_CANFD'
 
 
 class Footnote(Enum):

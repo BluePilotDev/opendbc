@@ -118,3 +118,4 @@ include-package-data = true
 "opendbc.car" = ["**/*.capnp", "**/*.toml"]
 "opendbc.dbc" = ["**/*.dbc"]
 "opendbc.safety" = ["*.h", "modes/*.h"]
+"opendbc.bluepilot_lateral" = ["safety/**/*.h"]  # BluePilot: the library headers opendbc/safety includes

@@ -56,6 +56,7 @@ class CarController(CarControllerBase):
     self.anti_overshoot_curvature_last = 0
     self.accel = 0.0
     self.gas = 0.0
+    self.bp_brake_actuate = False  # BluePilot (bp-full): for the braking indicator
     self.brake_request = False
     self.main_on_last = False
     self.lkas_enabled_last = False
@@ -83,7 +84,9 @@ class CarController(CarControllerBase):
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.main, CS.buttons_stock_values, resume=True))
     # if stock lane centering isn't off, send a button press to toggle it off
     # the stock system checks for steering pressed, and eventually disengages cruise control
-    elif CS.acc_tja_status_stock_values["Tja_D_Stat"] != 0 and (self.frame % CarControllerParams.ACC_UI_STEP) == 0:
+    # BluePilot: held like a real press (a single frame took the camera 26 s or more), only while engaged and not on openpilot longitudinal
+    elif ((CC.enabled or CC.latActive) and not self.CP.openpilotLongitudinalControl and CS.acc_tja_status_stock_values["Tja_D_Stat"] != 0
+          and (self.frame % CarControllerParams.TJA_PRESS_STEP) < CarControllerParams.TJA_PRESS_FRAMES):
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, tja_toggle=True))
     can_sends.extend(self.bp_icbm.update(CC_SP, CS, self.packer, self.CAN, self.frame))  # BluePilot (bp-full): ICBM set-speed presses
     can_sends.extend(CS.bp_mads_main_off.update_controller(CC, CC_SP, CS, self.packer, self.CAN, self.frame))  # BluePilot (bp-full): TRON main ends MADS
@@ -192,6 +195,7 @@ class CarController(CarControllerBase):
 
       self.accel = accel
       self.gas = gas
+      self.bp_brake_actuate = bool(brake_actuate)  # BluePilot (bp-full): for the braking indicator
 
     ### ui ###
     # BluePilot (bp-full): BP7's cluster display replaces upstream's UI block (sunnypilot/car/ford/bluepilot/hud_ext.py)

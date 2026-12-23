@@ -4,8 +4,8 @@ BluePilot (full BluePilot only): Ford car state extras, from BluePilot 7.
 - Cruise button events for the steering-wheel combo buttons (Set/+, Set/-, Cancel/Resume) and main
   cruise, so cruise-button management and speed limit assist can track the set speed.
 - The posted speed limit from the camera's traffic sign recognition (CarStateSP.speedLimit).
-- Hybrid/EV drive and battery values, brake lights, GPS and park-aid zones as `car_state_bp`. The host publishes
-  them as cereal's CarStateBP.
+- Hybrid/EV drive and battery values, brake lights, GPS, park-aid zones and the cabin illumination level as
+  `car_state_bp`. The host publishes them as cereal's CarStateBP.
 - CAN FD: the set speed's unit and the gear from the shifter, as BP7 reads them; every Ford: BP7's dash speed
   (vEgoCluster) floor and hysteresis.
 
@@ -27,6 +27,8 @@ Button = namedtuple('Button', ['event_type', 'can_addr', 'can_msg', 'values'])
 # CarParams.flags bits, BluePilot's own (FordFlags has CANFD = 1, HAS_BSM = 2; 4 is kept for the Edge)
 FORD_FLAG_BP_HEV_CLUSTER_DATA = 8   # Cluster_HEV_Data2 present
 FORD_FLAG_BP_HEV_BATTERY_DATA = 16  # Battery_Traction_1/3/4_FD1 present
+
+THERMAL_PACK_MAX_C = 100.0  # BattTrac_Te_Actl above this is the sensor's Unknown/Fault code, not a temperature
 
 # the dash speed (vEgoCluster) reads 0 below this and moves only by more than the gap (applied by the base interface)
 CLUSTER_MIN_SPEED = CV.KPH_TO_MS * 1.5
@@ -118,6 +120,9 @@ class CarStateExt:
     self.car_state_bp: dict = {}
     self.park_aid_seen: dict[str, tuple[int, int]] = {}  # frame timestamp and age in updates per message
     self.lane_change_disp_stock: dict | None = None  # the camera's last 0x4D6 frame, once one has arrived
+    # The host sets this once its cereal has CarStateBP.illumination. Until then the field stays out of car_state_bp:
+    # a host without it fails to publish carStateBP on a key it doesn't know (this repo's pin can move ahead of the host).
+    self.publish_illumination = False
     if _canfd_automatic(CP):
       self.canfd_shifter_values = CANDefine(DBC[CP.carFingerprint][Bus.pt]).dv["Gear_Shift_by_Wire_FD1"]["TrnRng_D_RqGsm"]
 
@@ -131,6 +136,8 @@ class CarStateExt:
     self.update_buttons(ret, cp)
     self.car_state_bp = self.hybrid_and_brake_lights(cp, cp_cam)
     self.car_state_bp["parkAid"] = self.park_aid(cp_cam)
+    if self.publish_illumination:
+      self.car_state_bp["illumination"] = self.illumination(cp)
     if self.CP.flags & FordFlags.CANFD and cp_cam.ts_nanos["LaneChange_Disp"]["LaneChgStat_D_Dsply"] > 0:
       self.lane_change_disp_stock = dict(cp_cam.vl["LaneChange_Disp"])
 
@@ -209,7 +216,8 @@ class CarStateExt:
     drive = dict(dataAvailable=False, throttleDemandPercent=0.0, throttleThresholdPercent=0.0, powerFlowMode="",
                  powerFlowModeValue=0, engineOnReason="", engineOnReasonValue=0)
     battery = dict(dataAvailable=False, voltHighLimit=0.0, voltLowLimit=0.0, voltActual=0.0, ampsActual=0.0,
-                   socMinPerc=0.0, socMaxPerc=0.0, socActual=0.0)
+                   socMinPerc=0.0, socMaxPerc=0.0, socActual=0.0,
+                   packTempC=0.0, coolantTempC=0.0, thermalDataAvailable=False)
 
     # brake lights: the body control module's lamp status
     lights_on = bool(cp.vl["BCM_Lamp_Stat_FD1"]["StopLghtOn_B_Stat"])
@@ -236,8 +244,24 @@ class CarStateExt:
       battery.update(dataAvailable=True, voltHighLimit=batt1["BattTrac_U_LimHi"], voltLowLimit=batt1["BattTrac_U_LimLo"],
                      voltActual=batt1["BattTrac_U_Actl"], ampsActual=amps, socMinPerc=batt3["BattTracSoc_Pc_MnPrtct"],
                      socMaxPerc=batt3["BattTracSoc_Pc_MxPrtct"], socActual=batt4["BattTracSoc2_Pc_Actl"])
+      # pack and battery-coolant temperatures; the pack sensor's raw 1022/1023 ("Unknown"/"Fault") decode to ~461 degC
+      pack_c = batt4["BattTrac_Te_Actl"]
+      if pack_c < THERMAL_PACK_MAX_C:
+        battery.update(packTempC=pack_c, coolantTempC=batt3["BattTracClnt_Te_Actl"], thermalDataAvailable=True)
 
     return dict(hybridDrive=drive, hybridBattery=battery, brakeLightStatus=lights, gps=car_state_bp_gps(cp))
+
+  @staticmethod
+  def illumination(cp) -> dict:
+    """The body module's interior lighting state (BodyInfo_3_FD1) for cereal's CarStateBP.Illumination.
+    CarState already requires this message (the doors), so it adds nothing to CAN validity. Dimming_Lvl is the level the
+    cluster and the switch backlights use: 1-12 Night_1..12 (the dimmer setting with the lamps on), 13-18 Day_1..6,
+    0 off, 254/255 unknown/invalid. Seen on a 2025 F-150: Night_4 with the lamps on, Day_6 by day."""
+    if not cp.ts_nanos["BodyInfo_3_FD1"]["Dimming_Lvl"]:
+      return dict(dataAvailable=False, dimmingLevel=0, dayNight=0, ambientLight=0)
+    body = cp.vl["BodyInfo_3_FD1"]
+    return dict(dataAvailable=True, dimmingLevel=int(body["Dimming_Lvl"]), dayNight=int(body["Day_Night_Status"]),
+                ambientLight=int(body["Litval"]))
 
   def _park_aid_fresh(self, cp_cam, msg: str, sig: str) -> bool:
     """A frame of `msg` arrived in the last PARK_AID_STALE_FRAMES updates: an optional message keeps its last values
