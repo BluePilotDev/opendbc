@@ -91,6 +91,17 @@ class TestRegenGates(unittest.TestCase):
     accel, gas, brake, _ = step(make(deep=False), -1.0, -1.0)
     self.assertTrue(brake)
 
+  def test_lightning_has_its_own_uncalibrated_floor(self):
+    ext = make(deep=True, car='FORD_F_150_LIGHTNING_MK1')
+    _, gas, brake, _ = step(ext, -0.8, -0.8)
+    self.assertEqual((gas, brake), (-0.8, False))  # asked as planned, without the Mach-E multiplier
+    _, gas, brake, _ = step(ext, -0.9, -0.9)
+    self.assertEqual((gas, brake), (INACTIVE, True))
+    CP_SP = structs.CarParamsSP()
+    CP = structs.CarParams(brand="ford", carFingerprint='FORD_F_150_LIGHTNING_MK1')
+    apply_regen_safety_param(CP, CP_SP, {"BPLongRegenBlend": "1"})
+    self.assertTrue(CP_SP.safetyParam & FordSafetyFlagsBP.REGEN_BLEND)
+
   def test_low_speed_and_stopping_are_not_regen(self):
     _, _, brake, _ = step(make(deep=True), -1.0, -1.0, v=2.0)
     self.assertTrue(brake)
