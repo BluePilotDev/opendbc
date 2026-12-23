@@ -15,6 +15,7 @@ from opendbc.car import structs
 from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.values import FordFlags, FordSafetyFlags
 from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import FORD_FLAG_BP_HEV_BATTERY_DATA, FORD_FLAG_BP_HEV_CLUSTER_DATA
+from opendbc.sunnypilot.car.ford.bluepilot.icbm import SET_SPEED_STEP_CARS
 
 # Safety param bit (ford.h): restrict a CAN Ford to the stock TX set (no ACCDATA), so the car's
 # own ACC runs. Upstream's CAN Ford always gets the longitudinal set, so the bit is BluePilot's
@@ -67,3 +68,6 @@ def apply_ford_ext_params_sp(ret: structs.CarParamsSP, stock_cp: structs.CarPara
   # ICBM: sunnypilot/car/ford/bluepilot/icbm.py. Not on the 16-byte platforms (FordFlags.TRON): their set-speed presses
   # have not been tried on those cars, and the only button presses sent there are upstream's
   ret.intelligentCruiseButtonManagementAvailable = not stock_cp.flags & FordFlags.TRON
+  # On these cars openpilot keeps its own cruise speed and steps the PCM to match.
+  if stock_cp.openpilotLongitudinalControl and stock_cp.carFingerprint in SET_SPEED_STEP_CARS:
+    ret.pcmCruiseSpeed = False
