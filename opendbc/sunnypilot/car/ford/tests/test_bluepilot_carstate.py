@@ -99,7 +99,8 @@ class TestCarStateExt(unittest.TestCase):
           packer.make_can_msg("Traffic_RecognitnData", cam, {"TsrVLim1MsgTxt_D_Rq": 55, "TsrVlUnitMsgTxt_D_Rq": 2}),
           packer.make_can_msg("Cluster_HEV_Data2", pt, {"PwrFlowTxt_D_Dsply": 5, "EngOnMsg1_D_Dsply": 1, "EffWhlLvl2_Pc_Dsply": 40}),
           packer.make_can_msg("Battery_Traction_1_FD1", pt, {"BattTrac_U_Actl": 350, "BattTrac_I_Actl": -20}),
-          packer.make_can_msg("Battery_Traction_4_FD1", pt, {"BattTracSoc2_Pc_Actl": 61}),
+          packer.make_can_msg("Battery_Traction_3_FD1", pt, {"BattTracClnt_Te_Actl": 24.0}),
+          packer.make_can_msg("Battery_Traction_4_FD1", pt, {"BattTracSoc2_Pc_Actl": 61, "BattTrac_Te_Actl": 31.5}),
           packer.make_can_msg("MtrTracData_1_FD1", pt, {"MtrTrac2_I_Actl": 30}),
           packer.make_can_msg("BCM_Lamp_Stat_FD1", pt, {"StopLghtOn_B_Stat": 1}),
         ]
@@ -112,6 +113,21 @@ class TestCarStateExt(unittest.TestCase):
         self.assertEqual((bp["hybridBattery"]["voltActual"], bp["hybridBattery"]["socActual"]), (350, 61))
         self.assertEqual(bp["hybridBattery"]["ampsActual"], -30 if car == CAR.FORD_MUSTANG_MACH_E_MK1 else -20)
         self.assertTrue(bp["brakeLightStatus"]["brakeLightsOn"])
+        self.assertEqual((bp["hybridBattery"]["thermalDataAvailable"], bp["hybridBattery"]["packTempC"], bp["hybridBattery"]["coolantTempC"]),
+                         (True, 31.5, 24.0))
+
+  def test_pack_sensor_fault_and_unknown_codes_read_as_unavailable(self):
+    for raw in (1022, 1023):  # BattTrac_Te_Actl "Unknown" and "Fault"
+      with self.subTest(raw=raw):
+        CP, CS = _car_state(CAR.FORD_ESCAPE_MK4, (0x365, 0x07A, 0x24B, 0x24C))
+        parsers = CS.get_can_parsers(CP, structs.CarParamsSP())
+        packer = CANPacker(DBC[CAR.FORD_ESCAPE_MK4][Bus.pt])
+        pt = parsers[Bus.pt].bus
+        msgs = [packer.make_can_msg("Battery_Traction_4_FD1", pt, {"BattTrac_Te_Actl": raw * 0.5 - 50})]
+        for p in parsers.values():
+          p.update([(0, msgs)])
+        CS.update(parsers)
+        self.assertFalse(CS.bp.car_state_bp["hybridBattery"]["thermalDataAvailable"])
 
   def test_optional_messages_never_required(self):
     # a car without the hybrid, lamp or sign recognition messages keeps CAN validity, CAN and CAN FD alike
@@ -337,3 +353,43 @@ class TestParkAid(unittest.TestCase):
     self.assertFalse(aid["dataAvailable"])
     self.assertEqual((aid["rearZones"], aid["rearStatus"]), ([0] * 4, 0))
     self.assertTrue(self.update(self.rear)["dataAvailable"])
+
+
+class TestIllumination(unittest.TestCase):
+  """BodyInfo_3_FD1's interior lighting level, which the comma's screen follows at night."""
+  def _state(self, car, requested=True):
+    CP, state = _car_state(car, (0x5A,))
+    state.bp.publish_illumination = requested
+    parsers = state.get_can_parsers(CP, structs.CarParamsSP())
+    return state, parsers, CANPacker(DBC[car][Bus.pt])
+
+  def _update(self, state, parsers, frames, now):
+    for parser in parsers.values():
+      parser.update([(now, frames)])
+    state.update(parsers)
+    return state.bp.car_state_bp["illumination"]
+
+  def test_left_out_until_the_host_asks(self):
+    state, parsers, packer = self._state(CAR.FORD_F_150_MK14, requested=False)
+    frame = packer.make_can_msg("BodyInfo_3_FD1", parsers[Bus.pt].bus, {"Dimming_Lvl": 4, "Day_Night_Status": 2, "Litval": 0})
+    for now in (10_000_000, 20_000_000):
+      for parser in parsers.values():
+        parser.update([(now, [frame])])
+      state.update(parsers)
+    self.assertNotIn("illumination", state.bp.car_state_bp)
+
+  def test_unavailable_before_the_message_arrives(self):
+    state, parsers, _ = self._state(CAR.FORD_F_150_MK14)
+    lit = self._update(state, parsers, [], 10_000_000)
+    self.assertEqual(lit, dict(dataAvailable=False, dimmingLevel=0, dayNight=0, ambientLight=0))
+
+  def test_night_and_day_levels(self):
+    for car in (CAR.FORD_ESCAPE_MK4, CAR.FORD_F_150_MK14):  # CAN and CAN FD
+      for level, day_night, litval in ((4, 2, 0), (18, 1, 5)):  # Night_4 / Day_6, as logged on a 2025 F-150
+        with self.subTest(car=car, level=level):
+          state, parsers, packer = self._state(car)
+          frame = packer.make_can_msg("BodyInfo_3_FD1", parsers[Bus.pt].bus,
+                                      {"Dimming_Lvl": level, "Day_Night_Status": day_night, "Litval": litval})
+          for now in (10_000_000, 20_000_000):  # the parser learns a signal read for the first time on the next frame
+            lit = self._update(state, parsers, [frame], now)
+          self.assertEqual(lit, dict(dataAvailable=True, dimmingLevel=level, dayNight=day_night, ambientLight=litval))

@@ -10,6 +10,7 @@ from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.values import DBC, RADAR
 from opendbc.car.interfaces import RadarInterfaceBase
 from opendbc.sunnypilot.car.ford.bluepilot.radar_ext import STEER_ASSIST_DATA_ADDR, SteerAssistRadar, create_steer_assist_data_parser
+from opendbc.sunnypilot.car.ford.bluepilot.radar_canfd import CanFdRadar, uses_canfd_radar  # BluePilot
 
 DELPHI_ESR_RADAR_MSGS = list(range(0x500, 0x540))
 
@@ -99,6 +100,10 @@ class RadarInterface(RadarInterfaceBase):
     self.clusters: list[Cluster] = []
 
     self.radar = DBC[CP.carFingerprint].get(Bus.radar)
+    # BluePilot: the CAN FD front radar in place of 0x3D7, when its setting was on at car start (radar_canfd.py)
+    if uses_canfd_radar(CP, CP_SP):
+      self.radar = RADAR.DELPHI_MRR_CANFD
+    # End BluePilot
     self.scan_index_invalid_cnt = 0
     self.radar_unavailable_cnt = 0
     self.prev_headerScanIndex = 0
@@ -116,8 +121,16 @@ class RadarInterface(RadarInterfaceBase):
       self.rcp = create_steer_assist_data_parser(CP)
       self.trigger_msg = STEER_ASSIST_DATA_ADDR
       self.steer_assist = SteerAssistRadar()
+    elif self.radar == RADAR.DELPHI_MRR_CANFD:  # BluePilot
+      self.canfd = CanFdRadar(CP)
+      self.rcp = self.canfd.rcp
     else:
       raise ValueError(f"Unsupported radar: {self.radar}")
+
+  def update(self, can_strings):
+    if self.rcp is not None and self.radar == RADAR.DELPHI_MRR_CANFD:  # BluePilot: it reads its slot frames itself, every scan
+      return self.canfd.update(can_strings)
+    return super().update(can_strings)
 
   def _update(self, rcp, updated_messages):
     ret = structs.RadarData()
