@@ -3,7 +3,7 @@
 import unittest
 
 import opendbc.safety.tests.test_ford as ford
-from opendbc.sunnypilot.car.ford.bluepilot.values_bp import FordSafetyFlagsBP, REGEN_MIN_GAS
+from opendbc.sunnypilot.car.ford.bluepilot.values_bp import FordSafetyFlagsBP, REGEN_LIMITED_MIN_GAS, REGEN_MIN_GAS
 
 
 class TestFordRegenCANFDLongitudinalSafety(ford.TestFordCANFDLongitudinalSafety):
@@ -32,6 +32,17 @@ class TestFordRegenCANFDLongitudinalSafety(ford.TestFordCANFDLongitudinalSafety)
     self.setUp()
     self.safety.set_controls_allowed(True)
     for gas in (-1.2, -1.6):
+      self.assertFalse(self._tx(self._acc_command_msg(gas, self.INACTIVE_ACCEL, False)), gas)
+
+
+class TestFordRegenLimitedCANFDLongitudinalSafety(ford.TestFordCANFDLongitudinalSafety):
+  _safety_param_sp = FordSafetyFlagsBP.REGEN_BLEND_LIMITED
+  MIN_GAS = REGEN_LIMITED_MIN_GAS
+
+  def test_the_limited_floor_is_exactly_minus_0_8(self):
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._acc_command_msg(-0.8, self.INACTIVE_ACCEL, False)))
+    for gas in (-0.81, -1.2, -1.6):
       self.assertFalse(self._tx(self._acc_command_msg(gas, self.INACTIVE_ACCEL, False)), gas)
 
 

@@ -145,6 +145,7 @@ static void ford_lka_hold(bool lat_active) {
 
 // BluePilot: regen coasting (SP param bit 14), set in ford_init: propulsion requests may go down to -1.6 m/s^2
 static bool ford_bp_regen_blend = false;
+static bool ford_bp_regen_limited = false;  // SP param bit 13: down to -0.8 m/s^2 only
 // End BluePilot
 
 static bool ford_fwd_hook(int bus_num, int addr) {
@@ -282,7 +283,22 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     .min_gas = 340,          // -1.6 m/s^2
     .inactive_gas = 0,
   };
-  const LongitudinalLimits *ford_long_limits = ford_bp_regen_blend ? &FORD_LONG_LIMITS_REGEN : &FORD_LONG_LIMITS;
+  const LongitudinalLimits FORD_LONG_LIMITS_REGEN_LIMITED = {
+    .max_accel = 5641,
+    .min_accel = 4231,
+    .inactive_accel = 5128,
+    .max_gas = 700,
+    .min_gas = 420,          // -0.8 m/s^2
+    .inactive_gas = 0,
+  };
+  const LongitudinalLimits *ford_long_limits = &FORD_LONG_LIMITS;
+  if (ford_bp_regen_limited) {
+    ford_long_limits = &FORD_LONG_LIMITS_REGEN_LIMITED;
+  } else if (ford_bp_regen_blend) {
+    ford_long_limits = &FORD_LONG_LIMITS_REGEN;
+  } else {
+    // stock floor
+  }
   // End BluePilot
 
   bool tx = true;
@@ -633,6 +649,8 @@ static safety_config ford_init(uint16_t param) {
   // BluePilot: regen coasting
   const uint16_t FORD_PARAM_BP_REGEN_BLEND = 0x4000U;
   ford_bp_regen_blend = GET_FLAG(safety_setup.current_safety_param_sp, FORD_PARAM_BP_REGEN_BLEND);
+  const uint16_t FORD_PARAM_BP_REGEN_LIMITED = 0x2000U;
+  ford_bp_regen_limited = GET_FLAG(safety_setup.current_safety_param_sp, FORD_PARAM_BP_REGEN_LIMITED);
   // End BluePilot
 
   // BluePilot: its startup bits (which check runs; BluePilot's own lateral's pinion source): the pinion RX check applies

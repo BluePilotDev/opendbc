@@ -130,6 +130,21 @@ class TestCarStateExt(unittest.TestCase):
       p.update([(1, msgs)])
     ret, _ = CS.update(parsers)
     self.assertAlmostEqual(CS.bp.regen_power_limit_kw, 1310 / 0.39 * ret.vEgo / 1000, delta=0.5)
+    for _ in range(101):  # the message stops: its last value must not be used
+      CS.update(parsers)
+    self.assertEqual(CS.bp.regen_power_limit_kw, 0.0)
+
+  def test_lightning_reads_one_pedal_drive(self):
+    car = CAR.FORD_F_150_LIGHTNING_MK1
+    CP, CS = _car_state(car, (0x365,))
+    parsers = CS.get_can_parsers(CP, structs.CarParamsSP())
+    msg = CANPacker(DBC[car][Bus.pt]).make_can_msg("HEV_Powertrain_Data6", parsers[Bus.pt].bus, {"OnePdlDrv_B_Stat": 1})
+    CS.update(parsers)
+    self.assertFalse(CS.bp.one_pedal_drive)
+    for p in parsers.values():
+      p.update([(1, [msg])])
+    CS.update(parsers)
+    self.assertTrue(CS.bp.one_pedal_drive)
 
   def test_pack_sensor_fault_and_unknown_codes_read_as_unavailable(self):
     for raw in (1022, 1023):  # BattTrac_Te_Actl "Unknown" and "Fault"
