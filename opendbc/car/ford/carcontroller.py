@@ -191,7 +191,8 @@ class CarController(CarControllerBase):
       # BluePilot (bp-full): BP longitudinal and its own brake/pre-charge requests replace brake_request above
       accel, gas, brake_actuate, precharge_actuate = self.bp_long.update(CC, CC_SP, CS, accel, gas, accel_due_to_pitch)
       can_sends.append(fordcan_ext.create_acc_msg(self.packer, self.CAN, CC.longActive, gas, accel, stopping,
-                                                  brake_actuate, precharge_actuate, v_ego_kph=V_CRUISE_MAX))
+                                                  brake_actuate, precharge_actuate, v_ego_kph=V_CRUISE_MAX,
+                                                  aeb_torque_cut=CS.stock_aeb_torque_cut))  # BluePilot: the camera's AEB torque cut
 
       self.accel = accel
       self.gas = gas
