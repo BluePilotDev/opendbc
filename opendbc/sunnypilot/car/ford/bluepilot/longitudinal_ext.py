@@ -17,8 +17,8 @@ import numpy as np
 from opendbc.car.ford.values import CAR, CarControllerParams
 from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import FORD_FLAG_BP_HEV_CLUSTER_DATA
 from opendbc.sunnypilot.car.ford.bluepilot.published import published_bool
-from opendbc.sunnypilot.car.ford.bluepilot.values_bp import (FORD_REGEN_MASS_DEFAULT_KG, FORD_REGEN_MASS_KG, REGEN_MIN_GAS,
-                                                             FordSafetyFlagsBP)
+from opendbc.sunnypilot.car.ford.bluepilot.values_bp import (FORD_REGEN_CAR_FLOOR, FORD_REGEN_MASS_DEFAULT_KG, FORD_REGEN_MASS_KG,
+                                                             REGEN_MIN_GAS, FordSafetyFlagsBP)
 
 # setting: BP7's default when the host doesn't publish it
 BPX_LONG_PARAMS = {
@@ -49,7 +49,13 @@ MIN_GAS = CarControllerParams.MIN_GAS
 # braking. Thresholds are on pitch-compensated accel: flag on below `on`, off above `off`.
 BrakeThresholds = namedtuple('BrakeThresholds', ['on', 'off'])
 BRAKE_STOCK = BrakeThresholds(on=BRAKE_ACTUATE_TARGET, off=BRAKE_ACTUATE_RELEASE)
-BRAKE_REGEN = BrakeThresholds(on=-0.55, off=-0.40)  # panda floor at MIN_GAS
+
+def brake_thresholds(plan_floor):
+  """Flag on just past the deepest planned decel regen covers."""
+  return BrakeThresholds(on=plan_floor - 0.05, off=plan_floor + 0.1)
+
+
+BRAKE_REGEN = brake_thresholds(MIN_GAS)
 # Hybrid: regen flattens out past a request of about -0.25 (-0.5 delivers about -0.34), and the car blends its own regen into
 # a light brake request, so the brake flag comes in earlier than on an EV. Measured on the F-150 hybrid.
 BRAKE_REGEN_HYBRID = BrakeThresholds(on=-0.30, off=-0.15)
@@ -86,7 +92,6 @@ def regen_decel(request):
 
 
 REGEN_PLAN_FLOOR = regen_decel(REGEN_MIN_GAS)  # deepest planned decel propulsion regen covers: -1.167
-BRAKE_REGEN_DEEP = BrakeThresholds(on=REGEN_PLAN_FLOOR - 0.05, off=REGEN_PLAN_FLOOR + 0.1)
 
 
 def regen_floor(panda_floor, limit_kw, v_ego, mass_kg):
@@ -98,7 +103,7 @@ def regen_floor(panda_floor, limit_kw, v_ego, mass_kg):
 
 def regen_thresholds(floor, panda_floor, hybrid=False):
   """Brake flag thresholds: the friction brakes take over just past what regen can do."""
-  base = BRAKE_REGEN_DEEP if panda_floor == REGEN_PLAN_FLOOR else BRAKE_REGEN_HYBRID if hybrid else BRAKE_REGEN
+  base = BRAKE_REGEN_HYBRID if hybrid and panda_floor == MIN_GAS else brake_thresholds(panda_floor)
   if floor <= panda_floor:
     return base
   on = float(np.clip(floor - 0.05, base.on, BRAKE_STOCK.on))
@@ -143,14 +148,16 @@ class LongitudinalExt:
     self.regen_hybrid = self.regen_capable and CP is not None and CP.carFingerprint not in REGEN_EV_CARS
     # the panda's gas floor is fixed at init: never go deeper than it
     self.deep_regen_allowed = CP_SP is not None and bool(CP_SP.safetyParam & FordSafetyFlagsBP.REGEN_BLEND)
+    self.car_floor = FORD_REGEN_CAR_FLOOR.get(CP.carFingerprint if CP is not None else None)
     self.regen_mass_kg = FORD_REGEN_MASS_KG.get(CP.carFingerprint if CP is not None else None, FORD_REGEN_MASS_DEFAULT_KG)
 
   def _regen(self, CS, accel, gas, accel_due_to_pitch):
     """Regen coasting on the final request. Returns (gas, brake_actuate, gas_floor)."""
-    # deep regen only with the driver's 1-Pedal Drive on: with it off the car is set up to coast, and delivers less
+    # deep regen only with the driver's 1-Pedal Drive on: with it off the driver has set the car up to coast
     deep = self.deep_regen_allowed and getattr(getattr(CS, 'bp', None), 'one_pedal_drive', False)
-    gas_floor = REGEN_MIN_GAS if deep else MIN_GAS
-    plan_floor = REGEN_PLAN_FLOOR if deep else MIN_GAS
+    calibrated = deep and self.car_floor is None
+    gas_floor = (self.car_floor or REGEN_MIN_GAS) if deep else MIN_GAS
+    plan_floor = REGEN_PLAN_FLOOR if calibrated else gas_floor
     floor = regen_floor(plan_floor, getattr(getattr(CS, 'bp', None), 'regen_power_limit_kw', None), CS.out.vEgo, self.regen_mass_kg)
     accel_pitch = accel + accel_due_to_pitch
     if accel_pitch > BRAKE_STOCK.off:
@@ -177,7 +184,7 @@ class LongitudinalExt:
       self.regen_brake_on = accel_pitch < -FRICTION_BACKUP_MIN_REQUEST
     if not regen_only:
       self.regen_monitor.reset(CS.out.aEgo)
-    if deep and regen_only:
+    if calibrated and regen_only:
       gas = max(regen_request(gas), gas_floor)
     if self.regen_brake_on or gas < gas_floor:
       gas = INACTIVE_GAS
