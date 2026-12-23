@@ -2,7 +2,11 @@
 import unittest
 from types import SimpleNamespace as NS
 
-from opendbc.car.ford.values import CarControllerParams
+from opendbc.can import CANPacker, CANParser
+from opendbc.car import Bus, gen_empty_fingerprint, structs
+from opendbc.car.ford.fordcan import CanBus
+from opendbc.car.ford.interface import CarInterface
+from opendbc.car.ford.values import CAR, DBC, CarControllerParams
 from opendbc.sunnypilot.car.ford.bluepilot.longitudinal_ext import LongitudinalExt
 
 MPH = 0.44704
@@ -82,10 +86,37 @@ class TestLongitudinalExt(unittest.TestCase):
     _, gas, _, _ = self.run_at(55, 1.0, 1.0, lead)
     self.assertEqual(gas, 1.0)
 
-  def test_braking_ramps_in(self):
-    lead = dict(dRel=60.0, vRel=-1.0, vLead=24.0)  # far, slow closing: rate limit applies
-    accel, _, _, _ = self.run_at(55, -1.0, CarControllerParams.INACTIVE_GAS, lead)
-    self.assertAlmostEqual(accel, -0.002)
+  def test_braking_from_propulsion(self):
+    car = CAR.FORD_EXPLORER_MK6
+    fp = gen_empty_fingerprint()
+    fp[0][0x5A] = 8
+    CP = CarInterface.get_params(car, fp, [], True, False, False)
+    bus = CanBus(CP).main
+    packer = CANPacker(DBC[car][Bus.pt])
+    for speed, distance in ((72, 0), (90, 60), (90, 10)):
+      with self.subTest(kph=speed, distance=distance):
+        ci = CarInterface(CP, structs.CarParamsSP())
+        ci.update([(0, [])])  # register the speed signal before the first command
+        parser = CANParser(DBC[car][Bus.pt], [("ACCDATA", float('nan'))], bus)
+        sp = structs.CarControlSP()
+        sp.leadOne.status, sp.leadOne.dRel = bool(distance), distance
+        sp.leadOne.vRel, sp.leadOne.vLead = -1., 24.
+        speed_msg = packer.make_can_msg("BrakeSysFeatures", bus, {"Veh_V_ActlBrk": speed})
+        for frame in range(7):
+          t = (frame + 1) * 10_000_000
+          ci.update([(t, [speed_msg])])
+          cc = structs.CarControl(enabled=True, longActive=True, actuators={"accel": 1.5 if frame < 2 else -1.})
+          actuators, sends = ci.apply(cc.as_reader(), sp, t)
+          parser.update([(t, sends)])
+          if frame % 2 == 0:
+            # One 3.5 m/s³ ramp at 50 Hz, starting at zero when propulsion ends.
+            acc = parser.vl["ACCDATA"]
+            expected = 1.5 if frame == 0 else -0.07 * (frame // 2)
+            self.assertAlmostEqual(acc["AccBrkTot_A_Rq"], expected, delta=0.005)
+            self.assertEqual(acc["AccBrkDecel_B_Rq"], frame == 6)
+            # Closing on a near lead caps propulsion at zero even while the brake channel reads +1.5.
+            sent = acc["AccPrpl_A_Rq"] if acc["AccPrpl_A_Rq"] != CarControllerParams.INACTIVE_GAS else acc["AccBrkTot_A_Rq"]
+            self.assertAlmostEqual(actuators.accel, sent, delta=0.005)
 
   def test_no_lead_holds_accel(self):
     # BP7 behavior, ported as-is (#16 follow-up)

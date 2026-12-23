@@ -166,7 +166,10 @@ class CarController(CarControllerBase):
 
         # The stock system has been seen rate limiting the brake accel to 5 m/s^3,
         # however even 3.5 m/s^3 causes some overshoot with a step response.
-        accel = max(accel, self.accel - (3.5 * CarControllerParams.ACC_CONTROL_STEP * DT_CTRL))
+        # BluePilot: the brake ramp starts at zero when switching from propulsion to braking.
+        previous = min(self.accel, 0.) if actuators.accel < 0. else self.accel
+        accel = max(accel, previous - (3.5 * CarControllerParams.ACC_CONTROL_STEP * DT_CTRL))
+        # End BluePilot
 
       accel = float(np.clip(accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
       gas = float(np.clip(gas, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
@@ -205,7 +208,9 @@ class CarController(CarControllerBase):
 
     new_actuators = actuators.as_builder()
     new_actuators.curvature = self.apply_curvature_last
-    new_actuators.accel = self.accel
+    # BluePilot: report the propulsion request when active, leaving the brake ramp independent.
+    new_actuators.accel = self.gas if self.gas != CarControllerParams.INACTIVE_GAS else self.accel
+    # End BluePilot
     new_actuators.gas = self.gas
 
     self.frame += 1
