@@ -111,6 +111,25 @@ class TestLongitudinalExt(unittest.TestCase):
     self.assertTrue(brake)
     self.assertEqual(gas, CarControllerParams.INACTIVE_GAS)
 
+  def test_coast_downhills_releases_brake_latch_and_suppresses_pitch_braking(self):
+    # At zero acceleration a descent still requests braking until the host publishes a coast.
+    for params in ({}, {"coast_downhills_active": b"0"}):
+      _, _, brake, precharge = self.run_at(40, 0.0, 0.0, pitch=-0.5, **params)
+      self.assertTrue(brake and precharge)
+
+    # Use the key as sent by the host so a mismatch in the reader fails here.
+    _, gas, brake, precharge = self.run_at(40, 0.0, 0.0, pitch=-0.5, coast_downhills_active=b"1")
+    self.assertFalse(brake or precharge)
+    self.assertEqual(gas, 0.0)
+
+    # Without a fresh coast flag the same downhill request resumes braking.
+    _, _, brake, precharge = self.run_at(40, 0.0, 0.0, pitch=-0.5)
+    self.assertTrue(brake and precharge)
+
+    # A negative command still brakes even if the host publishes the coast flag.
+    _, _, brake, precharge = self.run_at(40, -0.5, CarControllerParams.INACTIVE_GAS, pitch=-0.5, coast_downhills_active=b"1")
+    self.assertTrue(brake and precharge)
+
 
 if __name__ == '__main__':
   unittest.main()
