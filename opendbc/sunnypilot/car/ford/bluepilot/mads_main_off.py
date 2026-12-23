@@ -85,6 +85,8 @@ class MadsMainOffExt:
       return []
     if frame % CarControllerParams.BUTTONS_STEP != 0:
       return []
-    stock = {**CS.buttons_stock_values, "CcButtnOffPress": 1}
+    # the driver's buttons are copied as cancel and resume copy them, but for Set+/Set-: the panda passes those only
+    # while controls are allowed (ford.h), and here openpilot is not engaged, so a held one would block the Off press
+    stock = {**CS.buttons_stock_values, "CcButtnOffPress": 1, "CcAslButtnSetIncPress": 0, "CcAslButtnSetDecPress": 0}
     return [fordcan.create_button_msg(packer, CAN.camera, stock),
             fordcan.create_button_msg(packer, CAN.main, stock)]

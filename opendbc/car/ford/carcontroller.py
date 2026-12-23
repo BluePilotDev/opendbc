@@ -90,8 +90,7 @@ class CarController(CarControllerBase):
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, tja_toggle=True))
     can_sends = drop_held_set_buttons(can_sends)  # BluePilot (bp-full): cancel/resume/TJA frames don't replay a held Set+/Set-
     can_sends.extend(self.bp_icbm.update(CC, CC_SP, CS, self.packer, self.CAN, self.frame))  # BluePilot (bp-full): ICBM set-speed presses
-    # BluePilot (bp-full): TRON main ends MADS; its Off press doesn't replay a held Set+/Set- either
-    can_sends.extend(drop_held_set_buttons(CS.bp_mads_main_off.update_controller(CC, CC_SP, CS, self.packer, self.CAN, self.frame)))
+    can_sends.extend(CS.bp_mads_main_off.update_controller(CC, CC_SP, CS, self.packer, self.CAN, self.frame))  # BluePilot (bp-full): TRON main ends MADS
 
     # send lka msg at 33Hz
     # BluePilot (bp-full): upstream's where the status isn't read; elsewhere openpilot's own from the frame it starts

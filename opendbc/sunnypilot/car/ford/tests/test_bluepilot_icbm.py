@@ -7,7 +7,7 @@ from opendbc.can import CANDefine, CANPacker, CANParser
 from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.ford.interface import CarInterface
-from opendbc.car.ford.values import CAR, FordFlags
+from opendbc.car.ford.values import CAR, CarControllerParams, FordFlags
 from opendbc.car.ford import fordcan
 from opendbc.sunnypilot.car.ford.bluepilot.icbm import DRIVER_BUTTON_SIGNALS, IcbmExt, drop_held_set_buttons, press_allowed
 from opendbc.sunnypilot.car.ford.bluepilot.mads_main_off import MadsMainOffExt
@@ -127,9 +127,10 @@ class TestDropHeldSetButtons(unittest.TestCase):
           self.assertEqual(out, clean)
           self.assertEqual((out[pressed], out["CcAslButtnSetIncPress"], out["CcAslButtnSetDecPress"], out["TurnLghtSwtch_D_Stat"]), (1, 0, 0, 1))
 
-  def test_the_tron_off_press_loses_a_held_set_button_and_nothing_else(self):
-    # the Off press that ends MADS on a TRON Ford (mads_main_off.py) copies the driver's buttons too
-    for held in ({}, {"CcAslButtnSetIncPress": 1}, {"CcAslButtnSetDecPress": 1}):
+  def test_the_tron_off_press_carries_no_held_set_button_and_everything_else(self):
+    # the Off press that ends MADS on a TRON Ford (mads_main_off.py) copies the driver's buttons too, and clears the
+    # two Set signals in the frame it builds
+    for held in ({}, {"CcAslButtnSetIncPress": 1}, {"CcAslButtnSetDecPress": 1}, {"CcAslButtnSetIncPress": 1, "CcAslButtnSetDecPress": 1}):
       with self.subTest(held=held):
         ext = MadsMainOffExt(NS(flags=FordFlags.TRON))
         CC, CC_SP = NS(enabled=False), NS(mads=NS(enabled=True))
@@ -139,10 +140,10 @@ class TestDropHeldSetButtons(unittest.TestCase):
           ext.update_carstate(structs.CarState(), NS(vl={"Steering_Data_FD1": {"CcButtnOnOffPress": main}, "EngBrakeData": {"CcStat_D_Actl": cc_stat}}))
         sent = ext.update_controller(CC, CC_SP, CS, self.packer, CAN, 0)
         self.assertEqual(sorted(m[2] for m in sent), [CAN.main, CAN.camera])
-        self.assertEqual(any(decode(m)["CcAslButtnSetIncPress"] or decode(m)["CcAslButtnSetDecPress"] for m in sent), bool(held))
-        for m in drop_held_set_buttons(sent):
+        for m in sent:
           out = decode(m)
           self.assertEqual((out["CcButtnOffPress"], out["CcAslButtnSetIncPress"], out["CcAslButtnSetDecPress"], out["TurnLghtSwtch_D_Stat"]), (1, 0, 0, 1))
+          self.assertEqual(drop_held_set_buttons([m]), [m])  # nothing left for the controller's filter to clear
 
   def test_other_messages_are_untouched(self):
     other = [CanData(0x186, b"\xff" * 8, 0), CanData(0x3CA, b"\xff" * 8, 0)]
@@ -153,28 +154,37 @@ class TestCarControllerButtons(unittest.TestCase):
   """The real car controller, fed CAN: when ICBM's presses go out and what openpilot's own button frames carry."""
 
   def setUp(self):
-    car = CAR.FORD_F_150_MK14
+    self.start(CAR.FORD_F_150_MK14)
+
+  def start(self, car):
     CP = CarInterface.get_params(car, gen_empty_fingerprint(), [], False, False, False)
     CP_SP = CarInterface.get_params_sp(CP, car, gen_empty_fingerprint(), [], False, False, False)
     self.CI = CarInterface(CP, CP_SP)
     self.packer = CANPacker(DBC)
     self.nanos = 0
 
-  def button_frames(self, pcm_engaged, button=SendButtonState.none, held=(), gas=False, brake=False, **cc):
-    """Steering_Data_FD1 as openpilot sends it over 12 controller frames, decoded."""
-    can = [self.packer.make_can_msg("EngBrakeData", 0, {"CcStat_D_Actl": 5 if pcm_engaged else 0, "BpedDrvAppl_D_Actl": 2 if brake else 0}),
+  def button_frames(self, pcm_engaged, button=SendButtonState.none, held=(), gas=False, brake=False, frames=12, cc_stat=None,
+                    pcm_shown=None, tja_stat=0, mads=False, **cc):
+    """Steering_Data_FD1 as openpilot sends it over `frames` controller frames, decoded.
+
+    cc_stat: the truck's cruise status when it is not just engaged (5) or off (0); pcm_shown: what the car state shows
+    of it when that differs (the TRON main-off hides an engage); tja_stat: the camera's Tja_D_Stat."""
+    cc_stat = (5 if pcm_engaged else 0) if cc_stat is None else cc_stat
+    can = [self.packer.make_can_msg("EngBrakeData", 0, {"CcStat_D_Actl": cc_stat, "BpedDrvAppl_D_Actl": 2 if brake else 0}),
            self.packer.make_can_msg("EngVehicleSpThrottle", 0, {"ApedPos_Pc_ActlArb": 20 if gas else 0}),
-           self.packer.make_can_msg("Steering_Data_FD1", 0, dict.fromkeys(held, 1))]
+           self.packer.make_can_msg("Steering_Data_FD1", 0, dict.fromkeys(held, 1)),
+           self.packer.make_can_msg("ACCDATA_3", 2, {"Tja_D_Stat": tja_stat})]
     CC_SP = structs.CarControlSP()
     CC_SP.intelligentCruiseButtonManagement.sendButton = button
+    CC_SP.mads.enabled = mads
     CC = structs.CarControl(**cc).as_reader()
     out = []
     self.nanos += 10_000_000
     self.CI.update([(self.nanos, can)])  # the parser shows a message from its second sample on
-    for _ in range(12):
+    for _ in range(frames):
       self.nanos += 10_000_000
       CS = self.CI.update([(self.nanos, can)])[0]
-      self.assertEqual((CS.cruiseState.enabled, CS.gasPressed, CS.brakePressed), (pcm_engaged, gas, brake))
+      self.assertEqual((CS.cruiseState.enabled, CS.gasPressed, CS.brakePressed), (pcm_engaged if pcm_shown is None else pcm_shown, gas, brake))
       _, sends = self.CI.apply(CC, CC_SP, self.nanos)
       out += [{**decode(m), "bus": m[2]} for m in sends if m[0] == 0x083]
     return out
@@ -213,6 +223,32 @@ class TestCarControllerButtons(unittest.TestCase):
           self.assertTrue(frames)
           for f in frames:
             self.assertEqual((f[sent], f["CcAslButtnSetIncPress"], f["CcAslButtnSetDecPress"]), (1, 0, 0))
+
+  def test_the_tja_press_does_not_replay_a_set_button_the_driver_holds(self):
+    # the press that turns the camera's own lane centering off (Tja_D_Stat not 0), sent on the camera bus only
+    for held in ("CcAslButtnSetIncPress", "CcAslButtnSetDecPress"):
+      for cc in ({"enabled": True}, {"latActive": True}):  # engaged, and steering only (no controls allowed at the panda)
+        with self.subTest(held=held, cc=cc):
+          self.start(CAR.FORD_F_150_MK14)
+          self.assertEqual(self.button_frames(True, held=(held,), tja_stat=0, **cc), [])  # lane centering off: no press
+          frames = self.button_frames(True, held=(held,), tja_stat=2, frames=CarControllerParams.TJA_PRESS_STEP, **cc)
+          self.assertEqual(len(frames), CarControllerParams.TJA_PRESS_FRAMES)
+          for f in frames:
+            self.assertEqual((f["bus"], f["TjaButtnOnOffPress"], f["CcAslButtnSetIncPress"], f["CcAslButtnSetDecPress"]), (CAN.camera, 1, 0, 0))
+
+  def test_the_tron_main_off_press_does_not_replay_a_set_button_the_driver_holds(self):
+    # MADS on, openpilot not engaged: main pressed in standby, let go, and the truck engaged its ACC. The Off press
+    # that follows (mads_main_off.py) goes out with controls not allowed, where the panda rejects a frame with Set+/Set-
+    for held in ((), ("CcAslButtnSetIncPress",), ("CcAslButtnSetDecPress",), ("CcAslButtnSetIncPress", "CcAslButtnSetDecPress")):
+      with self.subTest(held=held):
+        self.start(CAR.FORD_F_150_MK14_5)
+        idle = {"enabled": False, "mads": True}
+        self.assertEqual(self.button_frames(False, cc_stat=3, **idle), [])                             # standby
+        self.assertEqual(self.button_frames(False, cc_stat=3, held=("CcButtnOnOffPress",), **idle), [])  # main pressed
+        frames = self.button_frames(True, pcm_shown=False, held=held, **idle)                          # let go; the truck engaged, hidden
+        self.assertEqual(sorted({f["bus"] for f in frames}), [CAN.main, CAN.camera])
+        for f in frames:
+          self.assertEqual((f["CcButtnOffPress"], f["CcAslButtnSetIncPress"], f["CcAslButtnSetDecPress"]), (1, 0, 0))
 
 
 class TestFordIcbmAvailable(unittest.TestCase):
