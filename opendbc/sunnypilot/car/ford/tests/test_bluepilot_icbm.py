@@ -32,6 +32,12 @@ def decode(msg):
   return parser.vl["Steering_Data_FD1"]
 
 
+# the 16-byte platforms: the two with FW fingerprints, and those chosen in the vehicle list only
+TRON_PLATFORMS = {CAR.FORD_F_150_MK14_5, CAR.FORD_EXPLORER_MK6_5, CAR.FORD_BRONCO_SPORT_MK1_5, CAR.FORD_EXPEDITION_MK5_5,
+                  CAR.FORD_F_SUPER_DUTY_MK5, CAR.FORD_MAVERICK_MK1_5, CAR.FORD_MUSTANG_MK7, CAR.FORD_MUSTANG_MACH_E_MK1_5,
+                  CAR.FORD_TRANSIT_MK4_5}
+
+
 class TestIcbmExt(unittest.TestCase):
   def setUp(self):
     self.icbm = IcbmExt()
@@ -68,11 +74,12 @@ class TestIcbmExt(unittest.TestCase):
 
 class TestFordIcbmAvailable(unittest.TestCase):
   def test_every_ford_is_icbm_available(self):
+    # every Ford but the 16-byte platforms (FordFlags.TRON), where the set-speed presses have not been tried
     for car in CAR:
       with self.subTest(car=car):
         CP = CarInterface.get_params(car, gen_empty_fingerprint(), [], False, False, False)
         CP_SP = CarInterface.get_params_sp(CP, car, gen_empty_fingerprint(), [], False, False, False)
-        self.assertTrue(CP_SP.intelligentCruiseButtonManagementAvailable)
+        self.assertEqual(CP_SP.intelligentCruiseButtonManagementAvailable, car not in TRON_PLATFORMS)
 
   def test_one_get_params_sp(self):
     # a clean upstream merge that adds its own Ford _get_params_sp would silently replace one of the two

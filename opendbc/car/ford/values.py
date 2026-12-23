@@ -18,6 +18,8 @@ class CarControllerParams:
   ACC_CONTROL_STEP = 2  # ACCDATA, 50Hz
   LKAS_UI_STEP = 100    # IPMA_Data, 1Hz
   ACC_UI_STEP = 20      # ACCDATA_3, 5Hz
+  TJA_PRESS_FRAMES = 10
+  TJA_PRESS_STEP = 110
   BUTTONS_STEP = 5      # Steering_Data_FD1, 10Hz, but send twice as fast
 
   STEER_DRIVER_ALLOWANCE = 1.0  # Driver intervention threshold, Nm
@@ -42,6 +44,7 @@ class CarControllerParams:
 class FordSafetyFlags(IntFlag):
   LONG_CONTROL = 1
   CANFD = 2
+  TRON = 4
 
 
 class FordFlags(IntFlag):
@@ -51,18 +54,29 @@ class FordFlags(IntFlag):
   # Static flags
   CANFD = 1
   ALT_STEER_ANGLE = 4  # BluePilot: no SteeringPinion_Data (sunnypilot/car/ford/carstate_ext.py)
+  # 16 byte messages (the 2024-26 F-150, the 2025-26 Explorer and Aviator). BluePilot: upstream's bit for it is 4,
+  # ALT_STEER_ANGLE here; 8 and 16 are the hybrid data bits (sunnypilot/car/ford/bluepilot/carstate_ext.py)
+  TRON = 32
 
 
 class RADAR:
   DELPHI_ESR = 'ford_fusion_2018_adas'
   DELPHI_MRR = 'FORD_CADS'
   STEER_ASSIST_DATA = 'ford_lincoln_base_pt'  # BluePilot: camera's lead object as radar (sunnypilot/car/ford/bluepilot/radar_ext.py)
+  # BluePilot: the CAN FD front radar ML3T-14D049-AL on bus 1 (any CAN FD Ford that has it), with its setting on; the
+  # platforms keep STEER_ASSIST_DATA (sunnypilot/car/ford/bluepilot/radar_canfd.py)
+  DELPHI_MRR_CANFD = 'FORD_MRR_CANFD'
 
 
 class Footnote(Enum):
   FOCUS = CarFootnote(
     "Refers only to the Focus Mk4 (C519) available in Europe/China/Taiwan/Australasia, not the Focus Mk3 (C346) in " +
     "North and South America/Southeast Asia.",
+    Column.MODEL,
+  )
+  # BluePilot
+  NOT_DRIVEN = CarFootnote(
+    "Not driven yet.",
     Column.MODEL,
   )
 
@@ -127,6 +141,16 @@ class CAR(Platforms):
     [FordCarDocs("Ford Bronco Sport 2021-24")],
     CarSpecs(wheelbase=2.67, steerRatio=17.7),
   )
+  # BluePilot: chosen in the vehicle list only (no FW fingerprints yet). TRON, as the F-150 2024-26: steered
+  # only with the camera's 0x3D6 at 16 bytes, dashcam otherwise (interface.py); the steering module's row by its exact
+  # part numbers, the fallback without one. Wheelbase 2668 mm and ratio 16.2 are RZ1C-14D007-AAF's (the 2025 row's data
+  # file; As-Built 2670 mm)
+  FORD_BRONCO_SPORT_MK1_5 = FordCANFDPlatformConfig(
+    [FordCarDocs("Ford Bronco Sport 2025-26")],
+    CarSpecs(wheelbase=2.67, steerRatio=16.2),
+    {Bus.pt: 'ford_lincoln_base_pt_tron_generated'},
+    flags=FordFlags.TRON,
+  )
   FORD_EDGE_MK2 = FordPlatformConfig(  # BluePilot
     [FordCarDocs("Ford Edge 2019-24")],
     CarSpecs(steerRatio=15.3, wheelbase=2.824),
@@ -154,17 +178,58 @@ class CAR(Platforms):
     ],
     CarSpecs(wheelbase=3.025, steerRatio=16.8),
   )
+  # BluePilot: the 2025-26 refresh (V1MC-14D003-AA and R1MC-14D003-AH, 16-byte lane messages; not driven yet). Wheelbase
+  # 3025 mm is in each held data file (V1MC-14D007-GAA, T1MC-14D007-ABC, -FAB); the steering ratio 17.5 is GAA's and
+  # ABC's (FAB has 16.5) and is learnt on the car; the rest is FORD_EXPLORER_MK6's. No Bus.radar, as the F-150's
+  FORD_EXPLORER_MK6_5 = FordCANFDPlatformConfig(
+    [
+      FordCarDocs("Ford Explorer 2025-26", "Co-Pilot360 Assist 2.0", footnotes=[Footnote.NOT_DRIVEN]),
+      FordCarDocs("Lincoln Aviator 2025-26", "Co-Pilot360 Plus", footnotes=[Footnote.NOT_DRIVEN]),
+    ],
+    CarSpecs(wheelbase=3.025, steerRatio=17.5),
+    {Bus.pt: 'ford_lincoln_base_pt_tron_generated'},
+    flags=FordFlags.TRON,
+  )
   FORD_EXPEDITION_MK4 = FordCANFDPlatformConfig(
     [FordCarDocs("Ford Expedition 2022-24", "Co-Pilot360 Assist 2.0", hybrid=False)],
     CarSpecs(wheelbase=3.69, steerRatio=17.0),
+  )
+  # BluePilot: chosen in the vehicle list only, as FORD_BRONCO_SPORT_MK1_5. Its module is RL14-14D003-AC, the F-150
+  # 2024-26's, with its own data files (RL14-14D007-AE, -EE, -GE), so it has no row yet. Wheelbase 3109 mm is two cars'
+  # As-Built (an Expedition and a Navigator); the ratio is FORD_EXPEDITION_MK4's (learnt on the car). The name is
+  # bp-7.1-tron's, so a selection made there carries over
+  FORD_EXPEDITION_MK5_5 = FordCANFDPlatformConfig(
+    [
+      FordCarDocs("Ford Expedition 2025-26", "Co-Pilot360 Assist 2.0"),
+      FordCarDocs("Lincoln Navigator 2025-26", "Co-Pilot360 Plus"),
+    ],
+    CarSpecs(wheelbase=3.11, steerRatio=17.0),
+    {Bus.pt: 'ford_lincoln_base_pt_tron_generated'},
+    flags=FordFlags.TRON,
   )
   FORD_F_150_MK14 = FordCANFDPlatformConfig(
     [FordCarDocs("Ford F-150 2021-23", "Co-Pilot360 Assist 2.0", hybrid=True)],
     CarSpecs(wheelbase=3.69, steerRatio=17.0),
   )
+  # BluePilot: no Bus.radar, as upstream's port: the camera's lead object as radar (radar_ext.py) reads the 8-byte DBC
+  FORD_F_150_MK14_5 = FordCANFDPlatformConfig(
+    [FordCarDocs("Ford F-150 2024-26", "Co-Pilot360 Assist 2.0")],
+    FORD_F_150_MK14.specs,
+    {Bus.pt: 'ford_lincoln_base_pt_tron_generated'},
+    flags=FordFlags.TRON,
+  )
   FORD_F_150_LIGHTNING_MK1 = FordF150LightningPlatform(
     [FordCarDocs("Ford F-150 Lightning 2022-25", "Co-Pilot360 Assist 2.0")],  # BluePilot (bp-full): BP7's years
     CarSpecs(wheelbase=3.70, steerRatio=16.9),
+  )
+  # BluePilot: chosen in the vehicle list only, as FORD_BRONCO_SPORT_MK1_5. Its modules (PC3C-14D003-BG, -BH) are on the
+  # fallback. Wheelbase 4.06 m is a crew cab short bed's (3.5-4.8 m by cab and bed; no data file read for it); the ratio
+  # is a start value, learnt on the car
+  FORD_F_SUPER_DUTY_MK5 = FordCANFDPlatformConfig(
+    [FordCarDocs("Ford F-Series Super Duty 2023-26", "Co-Pilot360 Assist 2.0")],
+    CarSpecs(wheelbase=4.06, steerRatio=17.0),
+    {Bus.pt: 'ford_lincoln_base_pt_tron_generated'},
+    flags=FordFlags.TRON,
   )
   FORD_FOCUS_MK4 = FordPlatformConfig(
     [FordCarDocs("Ford Focus 2018-22", "Adaptive Cruise Control with Lane Centering", footnotes=[Footnote.FOCUS], hybrid=True)],  # mHEV only
@@ -177,6 +242,14 @@ class CAR(Platforms):
     ],
     CarSpecs(wheelbase=3.076, steerRatio=17.0),
   )
+  # BluePilot: chosen in the vehicle list only, as FORD_BRONCO_SPORT_MK1_5. Its module (SZ1C-14D003-AE) is on the
+  # fallback. Wheelbase 3076 mm is a 2025 truck's As-Built, as FORD_MAVERICK_MK1's; the ratio is FORD_MAVERICK_MK1's
+  FORD_MAVERICK_MK1_5 = FordCANFDPlatformConfig(
+    [FordCarDocs("Ford Maverick 2025-26", "Co-Pilot360 Assist", hybrid=True)],
+    FORD_MAVERICK_MK1.specs,
+    {Bus.pt: 'ford_lincoln_base_pt_tron_generated'},
+    flags=FordFlags.TRON,
+  )
   FORD_MONDEO_MK5 = FordCANFDPlatformConfig(  # BluePilot
     [FordCarDocs("Ford Mondeo 2014-22", "Adaptive Cruise Control with Lane Centering")],
     CarSpecs(wheelbase=2.85, steerRatio=14.8),
@@ -185,9 +258,35 @@ class CAR(Platforms):
     [FordCarDocs("Ford Mustang Mach-E 2021-24", "All", setup_video="https://www.youtube.com/watch?v=AR4_eTF3b_A")],
     CarSpecs(wheelbase=2.984, steerRatio=17.0),  # TODO: check steer ratio
   )
+  # BluePilot: chosen in the vehicle list only, as FORD_BRONCO_SPORT_MK1_5. Wheelbase 2984 mm and ratio 14.6 are
+  # SJ9C-14D007-AAF's and -ABG's (the 2025 row's data files)
+  FORD_MUSTANG_MACH_E_MK1_5 = FordCANFDPlatformConfig(
+    [FordCarDocs("Ford Mustang Mach-E 2025-26", "All")],
+    CarSpecs(wheelbase=2.984, steerRatio=14.6),
+    {Bus.pt: 'ford_lincoln_base_pt_tron_generated'},
+    flags=FordFlags.TRON,
+  )
+  # BluePilot: chosen in the vehicle list only, as FORD_BRONCO_SPORT_MK1_5. The 2024 row (PR3C-14D003-AD) has path
+  # angle, never driven; the 2025 row (SR3C-14D003-AA) is curvature only. Wheelbase 2720 mm and ratio 15.5 are SR3C's
+  # tables
+  FORD_MUSTANG_MK7 = FordCANFDPlatformConfig(
+    [FordCarDocs("Ford Mustang 2024-26", "Co-Pilot360 Assist 2.0")],
+    CarSpecs(wheelbase=2.72, steerRatio=15.5),
+    {Bus.pt: 'ford_lincoln_base_pt_tron_generated'},
+    flags=FordFlags.TRON,
+  )
   FORD_RANGER_MK2 = FordCANFDPlatformConfig(
     [FordCarDocs("Ford Ranger 2024", "Adaptive Cruise Control with Lane Centering", setup_video="https://www.youtube.com/watch?v=2oJlXCKYOy0")],
     CarSpecs(wheelbase=3.27, steerRatio=17.0),
+  )
+  # BluePilot: chosen in the vehicle list only, as FORD_BRONCO_SPORT_MK1_5. No module of it read (the 2024 Transit's
+  # KK21-14D003-AM takes no lane centering at all: Not supported). Wheelbase 3.76 m is the 148 in medium wheelbase's;
+  # the ratio is a start value
+  FORD_TRANSIT_MK4_5 = FordCANFDPlatformConfig(
+    [FordCarDocs("Ford Transit 2025-26", "Co-Pilot360 Assist 2.0")],
+    CarSpecs(wheelbase=3.76, steerRatio=17.0),
+    {Bus.pt: 'ford_lincoln_base_pt_tron_generated'},
+    flags=FordFlags.TRON,
   )
 
 
@@ -228,6 +327,12 @@ def match_fw_to_car_fuzzy(live_fw_versions: LiveFwVersions, vin: str, offline_fw
       # Only check ECUs expected to have platform codes
       if ecu[0] not in PLATFORM_CODE_ECUS:
         continue
+
+      # BluePilot: a 16-byte platform's steering module must answer a strategy listed for it exactly: its 16-byte receive
+      # and its row are read per strategy, so an unlisted level is not taken for one (camera and radar stay fuzzy)
+      if ecu[0] == Ecu.eps and CAR(candidate).config.flags & FordFlags.TRON and \
+         not set(live_fw_versions.get(addr, set())) & set(expected_versions):
+        break
 
       # Expected platform codes & model year hints
       codes = get_platform_codes(expected_versions)
@@ -318,6 +423,19 @@ FW_QUERY_CONFIG = FwQueryConfig(
       bus=0,
       logging=True,
     ) for block_id, ecus in ASBUILT_BLOCKS],
+    # BluePilot: the steering module's strategy (F188), data file (F10A) and calibration (F124), logged and never
+    # matched: they are the key of the module's row (bluepilot_lateral/core/strategy.py). Each is asked once here. F188
+    # is asked again though the first two requests above ask it: a 2021 F-150 started while the comma was booting
+    # answered none of the steering module's early requests (F188, DE00-DE02) and both of these later ones, so the row
+    # had no strategy and the drive fell back. +0.1 s a start when the module doesn't answer
+    *[Request(
+      [StdQueries.TESTER_PRESENT_REQUEST, bytes([uds.SERVICE_TYPE.READ_DATA_BY_IDENTIFIER]) + p16(did)],
+      [StdQueries.TESTER_PRESENT_RESPONSE, bytes([uds.SERVICE_TYPE.READ_DATA_BY_IDENTIFIER + 0x40]) + p16(did)],
+      whitelist_ecus=[Ecu.eps],
+      bus=0,
+      logging=True,
+    ) for did in (0xF188, 0xF10A, 0xF124)],
+    # End BluePilot
   ],
   extra_ecus=[
     (Ecu.engine, 0x7e0, None),        # Powertrain Control Module

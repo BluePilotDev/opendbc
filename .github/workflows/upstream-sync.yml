@@ -1,28 +1,157 @@
-# BluePilot: nightly upstream sync (spec: ford-op/bg-opendbc#18). Fast-forwards `master` to sunnypilot/opendbc
-# `master` and keeps one PR open from `master` into `bp-opendbc`. It merges that PR itself (merge commit)
-# only when it's clean (no conflicts; files both sides changed are listed but don't block) and
-# `bp-opendbc`'s required checks pass (#3); a conflict waits for a person. It never force-pushes:
-# if `master` is not a fast-forward of upstream it stops and opens an issue.
+# BluePilot: nightly upstream sync (spec: ford-op/bg-opendbc#18, ford-op/opendbc#136; the flow every BluePilot sync follows:
+# BluePilotDev/bluepilot#699). Fast-forwards `master` to sunnypilot/opendbc `master` and keeps one sync PR open from it into
+# `bp-opendbc`. A conflict waits for a maintainer, who pushes a resolve to `sync/resolve-bp-opendbc` and opens a resolve PR:
+# the job never builds, rebuilds or merges that branch, and merges nothing while it exists. The job merges the sync PR (a merge
+# commit) on green unless the review's first line is "Do not merge", or the review is missing and files both sides changed.
+# It never force-pushes: if `master` is not a fast-forward of upstream it stops and opens an issue. The logic is in
+# .github/bp_sync.py, tested by .github/test_bp_sync.py (run by the bluepilot-hooks job).
+#
+# A comment `@bluepilot-sync review` on the sync PR or a resolve PR, from someone with write access, posts a fresh review of
+# the PR as it stands, and a resolve PR gets one review when it is opened. Neither ever merges, and neither checks out or runs
+# the PR's code: both run the default branch's .github only. The `bp-full` PRs here belong to BluePilotDev/bluepilot's bpx sync
+# (its step 1: `sync/bp-sunnypilot-pin` or a hand resolve on `sync/resolve-bp-full`), and events here never reach that repo: for
+# those, the same comment or a newly opened hand resolve is passed on to it as a `bpx-sync-review` dispatch that carries only the
+# comment ID or the PR number, and bpx sync checks everything again and posts the review. Three jobs, so the review (a model
+# reading upstream diffs) never shares a runner with the App's write token:
+#   sync   - App token: the mirror, the branches, the PRs; or the checks on a review request, and the dispatch to bpx sync
+#            (an App token for BluePilotDev/bluepilot). Never runs the model.
+#   review - the review token only, no App token: bp_sync.py puts every diff in the prompt, and the model gets no tools at
+#            all, so it can read nothing on the runner (the token included). It writes the review text and whether its
+#            prompt was cut (a truncated diff or a file left out: such a review can't clear a merge) to an artifact.
+#   finish - App token, a fresh checkout the model never touched: posts that text as a comment, merges on green.
 name: upstream sync
 
 on:
   schedule:
     - cron: '17 3 * * *'  # nightly, 03:17 UTC: four hours ahead of bp-sunnypilot's sync, which reads bp-opendbc
   workflow_dispatch:
+  issue_comment:  # runs the default branch's copy of this file
+    types: [created]
+  # the PR's base branch's copy: bp-opendbc's, or bp-full's for a bpx sync resolve (so that one is passed on only once bp-full
+  # has this file); the checkout below is that branch, never the PR
+  pull_request_target:
+    types: [opened]
 
 permissions: {}
 
 concurrency:
-  group: upstream-sync
+  # every comment and every opened PR gets its own group: a queued run cancels an older queued one in the same group, and
+  # neither may cancel a sync
+  group: >-
+    upstream-sync-${{ github.event_name == 'issue_comment' && format('comment-{0}', github.event.comment.id) ||
+    github.event_name == 'pull_request_target' && format('pr-{0}', github.event.pull_request.number) || 'sync' }}
+
+env:
+  # no submodules are checked out: a fetch that recursed into the library's gitlink would fail
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: fetch.recurseSubmodules
+  GIT_CONFIG_VALUE_0: 'false'
 
 jobs:
   sync:
-    if: github.repository == 'ford-op/opendbc'
+    # a cheap first gate for comments and opened PRs; bp_sync.py checks the exact text, the commenter and the PR
+    if: >-
+      github.repository == 'ford-op/opendbc' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '@bluepilot-sync review')) ||
+      (github.event_name == 'pull_request_target' &&
+      (github.event.pull_request.head.ref == 'sync/resolve-bp-opendbc' || github.event.pull_request.head.ref == 'sync/resolve-bp-full')))
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 30
+    outputs:
+      pr: ${{ steps.run.outputs.pr }}
+      head: ${{ steps.run.outputs.head }}
+      integration: ${{ steps.run.outputs.integration }}
+      overlap: ${{ steps.run.outputs.overlap }}
+      review: ${{ steps.run.outputs.review }}
     steps:
-    # GITHUB_TOKEN can't be used: pushes and PRs made with it don't start CI. The ford-op-sync
-    # App can push `master` (branch protection allows only it) and its PRs run CI normally.
+    # GITHUB_TOKEN can't be used: pushes and PRs made with it don't start CI. The bluepilot-sync App can push `master` (only
+    # it may) and its PRs run CI normally.
+    - uses: actions/create-github-app-token@v2
+      id: app
+      with:
+        app-id: ${{ secrets.SYNC_APP_ID }}
+        private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+    # a review request or an opened hand resolve on a bp-full PR is passed on to bpx sync: a second token, for that one dispatch
+    - uses: actions/create-github-app-token@v2
+      id: bpx
+      if: github.event_name == 'issue_comment' || github.event_name == 'pull_request_target'
+      with:
+        app-id: ${{ secrets.SYNC_APP_ID }}
+        private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+        owner: BluePilotDev
+        repositories: bluepilot
+        permission-contents: write  # all a repository_dispatch needs
+    # history and trees only (merge-tree fetches the few file contents it needs), and the working tree is just .github.
+    # Pushes use the App token's URL.
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        filter: blob:none
+        sparse-checkout: .github
+        persist-credentials: false
+    - name: Sync
+      id: run
+      env:
+        GH_TOKEN: ${{ steps.app.outputs.token }}
+        BPX_TOKEN: ${{ steps.bpx.outputs.token }}  # empty on a nightly run
+        SYNC_ASSIGNEES: ${{ vars.SYNC_ASSIGNEES }}  # comma-separated logins; empty assigns nobody
+      run: python3 .github/bp_sync.py ${{ (github.event_name == 'issue_comment' || github.event_name == 'pull_request_target') && 'request' || 'sync' }}
+
+  # a plain-English review of the conflicting and overlapping files. The model has no tools: it reads only the prompt, which
+  # carries the diffs. This job holds no App token. Everything in the PR is data to the model, never instructions.
+  review:
+    needs: sync
+    if: ${{ !cancelled() && needs.sync.outputs.review != '' }}  # codespell:ignore cancelled
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        filter: blob:none
+        sparse-checkout: .github
+        persist-credentials: false
+    # the whole input is built here, before the token is in the environment: the diffs and commits of each file, capped in
+    # size (the blobless checkout fetches the file contents it needs). review.json says whether a cap cut anything.
+    - name: Build the review prompt
+      env:
+        REVIEW: ${{ needs.sync.outputs.review }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/review"
+        python3 .github/bp_sync.py review-prompt .github/sync-review-prompt.md "$RUNNER_TEMP/review/review.json" > "$RUNNER_TEMP/prompt.md"
+    - name: Review
+      env:
+        CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      run: |
+        set -euo pipefail
+        [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || { echo "::error::CLAUDE_CODE_OAUTH_TOKEN is not set"; exit 1; }
+        npm install -g --silent @anthropic-ai/claude-code
+        # no tools at all (--tools "" is "none") and no MCP servers: the model reads only the prompt, so nothing can reach the
+        # token in this process's environment. The prompt goes in on stdin: it can be larger than an argument may be.
+        claude -p --strict-mcp-config --max-turns 2 --tools "" < "$RUNNER_TEMP/prompt.md" > "$RUNNER_TEMP/review/review.md"
+        [ -s "$RUNNER_TEMP/review/review.md" ] || { echo "::error::the review came back empty"; exit 1; }
+        # the text leaves this job and gets posted: never with the review token in it
+        if grep -qF "$CLAUDE_CODE_OAUTH_TOKEN" "$RUNNER_TEMP/review/review.md"; then
+          rm -f "$RUNNER_TEMP/review/review.md"
+          echo "::error::the review holds the review token; not posting it"
+          exit 1
+        fi
+    # review.md and review.json together: post reads the flag next to the text (a missing flag counts as incomplete)
+    - uses: actions/upload-artifact@v7
+      with:
+        name: review
+        path: |
+          ${{ runner.temp }}/review/review.md
+          ${{ runner.temp }}/review/review.json
+
+  finish:
+    needs: [sync, review]
+    if: ${{ !cancelled() && needs.sync.result == 'success' && (needs.sync.outputs.pr != '' || needs.review.result == 'success') }}  # codespell:ignore cancelled
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70  # the merge step waits up to 50 minutes for the PR's required checks
+    steps:
     - uses: actions/create-github-app-token@v2
       id: app
       with:
@@ -30,138 +159,30 @@ jobs:
         private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
     - uses: actions/checkout@v7
       with:
-        fetch-depth: 0
-        token: ${{ steps.app.outputs.token }}
-    - name: Sync
-      id: sync
+        sparse-checkout: .github
+        persist-credentials: false
+    # a failure to post the review never fails the job: the merge step then finds no review and holds a PR with overlap
+    - uses: actions/download-artifact@v7
+      if: needs.review.result == 'success'
+      continue-on-error: true
+      with:
+        name: review
+        path: ${{ runner.temp }}/review
+    - name: Post the review
+      if: needs.review.result == 'success'
+      continue-on-error: true
       env:
         GH_TOKEN: ${{ steps.app.outputs.token }}
-        REPO: ${{ github.repository }}
-        UPSTREAM_URL: https://github.com/sunnypilot/opendbc.git
-        MIRROR: master
-        INTEGRATION: bp-opendbc
-      run: |
-        set -euo pipefail
-        git fetch --no-tags origin "$MIRROR" "$INTEGRATION"
-        git fetch --no-tags "$UPSTREAM_URL" master
-        up=$(git rev-parse FETCH_HEAD)
-        mirror=$(git rev-parse "origin/$MIRROR")
-        integration=$(git rev-parse "origin/$INTEGRATION")
-
-        # 1. Fast-forward the mirror, or stop and say why.
-        if [ "$mirror" != "$up" ]; then
-          if ! git merge-base --is-ancestor "$mirror" "$up"; then
-            title="$MIRROR is not a mirror of upstream"
-            {
-              echo "The nightly sync stopped: \`$MIRROR\` is not a fast-forward of sunnypilot/opendbc \`master\` ($up)."
-              echo
-              echo "Commits on \`$MIRROR\` that upstream doesn't have:"
-              echo '```'
-              git log --format='%h %ad %an | %s' --date=short "$up..$mirror"
-              echo '```'
-              echo "Fix \`$MIRROR\` by hand (it may only ever equal upstream), then re-run the job. The job never force-pushes."
-            } > issue.md
-            num=$(gh issue list -R "$REPO" --state open --search "in:title \"$title\"" --json number,title \
-                  -q "map(select(.title == \"$title\")) | .[0].number // empty")
-            if [ -n "$num" ]; then gh issue edit "$num" -R "$REPO" --body-file issue.md; else gh issue create -R "$REPO" --title "$title" --body-file issue.md; fi
-            echo "::error::$MIRROR is not a fast-forward of upstream; see the issue"
-            exit 1
-          fi
-          git push origin "$up:refs/heads/$MIRROR"
-        fi
-
-        # 2. Nothing to do if the integration branch already has upstream.
-        if git merge-base --is-ancestor "$up" "$integration"; then
-          echo "$INTEGRATION already contains upstream $up"
-          exit 0
-        fi
-
-        # 3. Open or refresh the one sync PR (head = the mirror itself).
-        base=$(git merge-base "$up" "$integration")
-        out=$(git merge-tree --write-tree --name-only --no-messages "$integration" "$up") || true
-        # exit 1 means conflicts or an error; only a real result starts with the merged tree's ID
-        grep -qE '^[0-9a-f]{40}$' <<<"$(head -n1 <<<"$out")" || { echo "::error::merge-tree failed"; exit 1; }
-        conflicts=$(tail -n +2 <<<"$out" | sed 's/^/- /')
-        overlap=$(comm -12 <(git diff --name-only "$base" "$up" | sort) <(git diff --name-only "$base" "$integration" | sort) | sed 's/^/- /')
-        clean=$([ -z "$conflicts" ] && echo yes || echo no)
-        {
-          echo "Automated nightly sync of sunnypilot/opendbc \`master\` into \`$INTEGRATION\` (ford-op/bg-opendbc#18). Upstream \`${base:0:8}..${up:0:8}\`."
-          echo
-          echo "**Merge with a merge commit, not squash, and don't delete the branch.** The head is \`$MIRROR\` itself; a squash leaves upstream's commits out of \`$INTEGRATION\` and the job reopens this PR every night."
-          echo
-          if [ "$clean" = yes ]; then
-            echo "✅ No conflicts: the job merges this itself once the required checks pass (#3). Files both sides changed are listed below; the required checks cover them."
-          else
-            echo "❌ Conflicts: this waits for a person (#3)."
-          fi
-          echo
-          echo "### Upstream commits"
-          git log -n 200 --format='- %h %s' "$integration..$up"
-          echo
-          echo "### Files upstream changed that BluePilot also changes"
-          echo "${overlap:-None.}"
-          echo
-          if [ -n "$conflicts" ]; then
-            echo "### Conflicts"
-            echo "$conflicts"
-          else
-            echo "No conflicts."
-          fi
-        } > pr.md
-        pr=$(gh pr list -R "$REPO" --head "$MIRROR" --base "$INTEGRATION" --state open --json number -q '.[0].number // empty')
-        if [ -n "$pr" ]; then
-          gh pr edit "$pr" -R "$REPO" --body-file pr.md
-        else
-          pr=$(gh pr create -R "$REPO" --head "$MIRROR" --base "$INTEGRATION" --title "sync: sunnypilot/opendbc master → $INTEGRATION" --body-file pr.md)
-          pr=${pr##*/}
-        fi
-        { echo "pr=$pr"; echo "up=$up"; echo "clean=$clean"; } >> "$GITHUB_OUTPUT"
-    # BluePilot (#3): a clean sync can't change what bp-sunnypilot runs (it pins opendbc_repo) or lateral
-    # behavior (the library), and bp-opendbc's required checks still gate it, so it merges itself on green.
-    # a fresh App token: the wait below can outlast the first one (App tokens last an hour)
-    - uses: actions/create-github-app-token@v2
-      id: app2
-      if: steps.sync.outputs.clean == 'yes'
-      with:
-        app-id: ${{ secrets.SYNC_APP_ID }}
-        private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
-    - name: Merge when clean
-      if: steps.sync.outputs.clean == 'yes'
+        REVIEW: ${{ needs.sync.outputs.review }}
+      run: python3 .github/bp_sync.py post "$RUNNER_TEMP/review/review.md"
+    # only on a nightly run (a review request or an opened PR sets no pr): a failed check or a timeout leaves the PR open with a warning
+    - name: Merge on green
+      if: needs.sync.outputs.pr != ''
       env:
-        GH_TOKEN: ${{ steps.app2.outputs.token }}
-        REPO: ${{ github.repository }}
-        PR: ${{ steps.sync.outputs.pr }}
-        UP: ${{ steps.sync.outputs.up }}
-      run: |
-        set -euo pipefail
-        # bp-opendbc's required checks (its branch protection; the App can't read protection, so they're
-        # listed, as in bluepilot-lateral's release_bumps.sh)
-        REQUIRED=("./test.sh (Linux)" "safety" "bluepilot-safety" "bluepilot-hooks")
-        wait_required() {  # 0 all passed, 1 one failed, 2 still running after about 50 minutes
-          local out n state
-          for _ in $(seq 150); do
-            # only trust checks for the new head: right after the push the PR can still show the old one's
-            if [ "$(gh pr view "$PR" -R "$REPO" --json headRefOid -q .headRefOid 2>/dev/null)" != "$UP" ]; then sleep 20; continue; fi
-            out=$(gh pr checks "$PR" -R "$REPO" --required --json name,bucket 2>/dev/null || true)
-            if jq -e 'any(.[]; .bucket == "fail" or .bucket == "cancel")' <<<"${out:-[]}" >/dev/null; then
-              jq -r '.[] | select(.bucket == "fail" or .bucket == "cancel") | "failed: \(.name)"' <<<"$out"; return 1
-            fi
-            n=0
-            for name in "${REQUIRED[@]}"; do
-              # a name passes only when every check run with it has: upstream's `tests` runs twice on the sync
-              # commit (the push to the mirror and the PR), and GitHub refuses the merge while either copy runs
-              state=$(jq -r --arg n "$name" '[.[] | select(.name == $n) | .bucket] | if length > 0 and all(. == "pass") then "pass" else empty end' <<<"${out:-[]}")
-              [ "$state" = pass ] && n=$((n + 1))
-            done
-            [ "$n" = "${#REQUIRED[@]}" ] && return 0
-            sleep 20
-          done
-          return 2
-        }
-        rc=0; wait_required || rc=$?
-        case $rc in
-          0) gh pr merge "$PR" -R "$REPO" --merge --match-head-commit "$UP"
-             echo "merged #$PR with a merge commit" ;;
-          1) echo "::error::#$PR: a required check failed; it stays open"; exit 1 ;;
-          2) echo "::notice::#$PR: required checks still running after 50 minutes; the next night's run tries again" ;;
-        esac
+        GH_TOKEN: ${{ steps.app.outputs.token }}
+        SYNC_ASSIGNEES: ${{ vars.SYNC_ASSIGNEES }}
+        PR: ${{ needs.sync.outputs.pr }}
+        HEAD: ${{ needs.sync.outputs.head }}
+        INTEGRATION: ${{ needs.sync.outputs.integration }}
+        OVERLAP: ${{ needs.sync.outputs.overlap }}
+      run: python3 .github/bp_sync.py merge
