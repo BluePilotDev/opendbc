@@ -16,9 +16,9 @@ INACTIVE = CarControllerParams.INACTIVE_GAS
 MIN_GAS = CarControllerParams.MIN_GAS
 
 
-def make(flags=FORD_FLAG_BP_HEV_CLUSTER_DATA, deep=False, car='FORD_MUSTANG_MACH_E_MK1'):
+def make(flags=FORD_FLAG_BP_HEV_CLUSTER_DATA, deep=False, car='FORD_MUSTANG_MACH_E_MK1', bit=FordSafetyFlagsBP.REGEN_BLEND):
   CP = NS(flags=flags, carFingerprint=car)
-  CP_SP = NS(safetyParam=FordSafetyFlagsBP.REGEN_BLEND if deep else 0)
+  CP_SP = NS(safetyParam=bit if deep else 0)
   return LongitudinalExt(CP, CP_SP)
 
 
@@ -92,7 +92,7 @@ class TestRegenGates(unittest.TestCase):
     self.assertTrue(brake)
 
   def test_lightning_has_its_own_uncalibrated_floor(self):
-    ext = make(deep=True, car='FORD_F_150_LIGHTNING_MK1')
+    ext = make(deep=True, car='FORD_F_150_LIGHTNING_MK1', bit=FordSafetyFlagsBP.REGEN_BLEND_LIMITED)
     _, gas, brake, _ = step(ext, -0.8, -0.8)
     self.assertEqual((gas, brake), (-0.8, False))  # asked as planned, without the Mach-E multiplier
     _, gas, brake, _ = step(ext, -0.9, -0.9)
@@ -100,7 +100,7 @@ class TestRegenGates(unittest.TestCase):
     CP_SP = structs.CarParamsSP()
     CP = structs.CarParams(brand="ford", carFingerprint='FORD_F_150_LIGHTNING_MK1')
     apply_regen_safety_param(CP, CP_SP, {"BPLongRegenBlend": "1"})
-    self.assertTrue(CP_SP.safetyParam & FordSafetyFlagsBP.REGEN_BLEND)
+    self.assertEqual(CP_SP.safetyParam, FordSafetyFlagsBP.REGEN_BLEND_LIMITED)
 
   def test_low_speed_and_stopping_are_not_regen(self):
     _, _, brake, _ = step(make(deep=True), -1.0, -1.0, v=2.0)

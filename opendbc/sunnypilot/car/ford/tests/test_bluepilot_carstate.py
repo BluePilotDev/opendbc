@@ -130,6 +130,9 @@ class TestCarStateExt(unittest.TestCase):
       p.update([(1, msgs)])
     ret, _ = CS.update(parsers)
     self.assertAlmostEqual(CS.bp.regen_power_limit_kw, 1310 / 0.39 * ret.vEgo / 1000, delta=0.5)
+    for _ in range(101):  # the message stops: its last value must not be used
+      CS.update(parsers)
+    self.assertEqual(CS.bp.regen_power_limit_kw, 0.0)
 
   def test_pack_sensor_fault_and_unknown_codes_read_as_unavailable(self):
     for raw in (1022, 1023):  # BattTrac_Te_Actl "Unknown" and "Fault"

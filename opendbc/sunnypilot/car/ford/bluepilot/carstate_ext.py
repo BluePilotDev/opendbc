@@ -59,7 +59,7 @@ PARK_AID_FRONT = ("ParkAid_Aud_Warn_Stat", ("PrkAidSnsFlCrnr_D_Stat", "PrkAidSns
                                             "PrkAidSnsFrCrnr_D_Stat"))
 PARK_AID_REAR = ("ParkAid_Aud_Warn_Stat2", ("PrkAidSnsRlCrnr_D_Stat", "PrkAidSnsRlCntr_D_Stat", "PrkAidSnsRrCntr_D_Stat",
                                             "PrkAidSnsRrCrnr_D_Stat"))
-PARK_AID_STALE_FRAMES = 100  # car state updates (1 s at 100 Hz) without a new frame before the zones count as gone
+STALE_FRAMES = 100  # car state updates (1 s at 100 Hz) without a new frame before an optional message counts as gone
 
 HEV_POWER_FLOW_MODES = {
   0: "", 1: "Hybrid Drive", 2: "Charging HV Battery", 3: "Idle", 4: "Idle with Charging", 5: "Electric Drive",
@@ -124,7 +124,7 @@ class CarStateExt:
     self.cruise_enabled_prev = False
     self.main_cruise_pressed_recently = False
     self.car_state_bp: dict = {}
-    self.park_aid_seen: dict[str, tuple[int, int]] = {}  # frame timestamp and age in updates per message
+    self.frames_seen: dict[str, tuple[int, int]] = {}  # frame timestamp and age in updates per message
     self.lane_change_disp_stock: dict | None = None  # the camera's last 0x4D6 frame, once one has arrived
     self.regen_power_limit_kw = None  # what the pack will take now; None when the car doesn't say
     # The host sets this once its cereal has CarStateBP.illumination. Until then the field stays out of car_state_bp:
@@ -143,11 +143,13 @@ class CarStateExt:
     self.update_buttons(ret, cp)
     self.car_state_bp = self.hybrid_and_brake_lights(cp, cp_cam)
     self.car_state_bp["parkAid"] = self.park_aid(cp_cam)
+    # a limit that stopped arriving is 0: no regen, the brakes carry it
     if self.CP.flags & FORD_FLAG_BP_CHARGING_DATA:
-      self.regen_power_limit_kw = cp.vl["Battery_Traction_5_FD1"]["BattTrac2_Pw_ChrgInst"] / 1000.0
+      fresh = self._fresh(cp, "Battery_Traction_5_FD1", "BattTrac2_Pw_ChrgInst")
+      self.regen_power_limit_kw = cp.vl["Battery_Traction_5_FD1"]["BattTrac2_Pw_ChrgInst"] / 1000.0 if fresh else 0.0
     elif self.CP.carFingerprint in FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M:
-      # 0 until the message arrives: no regen, the brakes carry it
-      torque = max(-cp.vl["VehicleOperatingModes"]["PrplWhlRgenMn_Tq_Actl"], 0.0)
+      fresh = self._fresh(cp, "VehicleOperatingModes", "PrplWhlRgenMn_Tq_Actl")
+      torque = max(-cp.vl["VehicleOperatingModes"]["PrplWhlRgenMn_Tq_Actl"], 0.0) if fresh else 0.0
       radius = FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M[self.CP.carFingerprint]
       self.regen_power_limit_kw = torque / radius * max(ret.vEgo, 1.0) / 1000.0
     if self.publish_illumination:
@@ -277,20 +279,20 @@ class CarStateExt:
     return dict(dataAvailable=True, dimmingLevel=int(body["Dimming_Lvl"]), dayNight=int(body["Day_Night_Status"]),
                 ambientLight=int(body["Litval"]))
 
-  def _park_aid_fresh(self, cp_cam, msg: str, sig: str) -> bool:
-    """A frame of `msg` arrived in the last PARK_AID_STALE_FRAMES updates: an optional message keeps its last values
-    after it stops, and the zones must not stay on screen from a module that went quiet."""
-    ts = cp_cam.ts_nanos[msg][sig]
-    last_ts, since = self.park_aid_seen.get(msg, (0, 0))
+  def _fresh(self, cp, msg: str, sig: str) -> bool:
+    """A frame of `msg` arrived in the last STALE_FRAMES updates: an optional message keeps its last values
+    after it stops, and those must not be used from a module that went quiet."""
+    ts = cp.ts_nanos[msg][sig]
+    last_ts, since = self.frames_seen.get(msg, (0, 0))
     since = 0 if ts != last_ts else since + 1
-    self.park_aid_seen[msg] = (ts, since)
-    return ts > 0 and since < PARK_AID_STALE_FRAMES
+    self.frames_seen[msg] = (ts, since)
+    return ts > 0 and since < STALE_FRAMES
 
   def park_aid(self, cp_cam) -> dict:
     """The module's parking zones and status for cereal's CarStateBP.ParkAid."""
     (front_msg, front_sigs), (rear_msg, rear_sigs) = PARK_AID_FRONT, PARK_AID_REAR
-    front_ok = self._park_aid_fresh(cp_cam, front_msg, front_sigs[0])
-    rear_ok = self._park_aid_fresh(cp_cam, rear_msg, rear_sigs[0])
+    front_ok = self._fresh(cp_cam, front_msg, front_sigs[0])
+    rear_ok = self._fresh(cp_cam, rear_msg, rear_sigs[0])
     front, rear = cp_cam.vl[front_msg], cp_cam.vl[rear_msg]
     return dict(
       dataAvailable=front_ok and rear_ok,

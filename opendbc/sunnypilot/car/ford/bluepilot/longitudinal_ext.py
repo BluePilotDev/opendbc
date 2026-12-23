@@ -129,8 +129,9 @@ class LongitudinalExt:
     self.regen_monitor = RegenShortfallMonitor()
     self.regen_capable = CP is not None and bool(CP.flags & FORD_FLAG_BP_HEV_CLUSTER_DATA)  # hybrid/EV: ICE has no regen
     # the panda's gas floor is fixed at init: never go deeper than it
-    self.deep_regen_allowed = CP_SP is not None and bool(CP_SP.safetyParam & FordSafetyFlagsBP.REGEN_BLEND)
     self.car_floor = FORD_REGEN_CAR_FLOOR.get(CP.carFingerprint if CP is not None else None)
+    deep_flag = FordSafetyFlagsBP.REGEN_BLEND if self.car_floor is None else FordSafetyFlagsBP.REGEN_BLEND_LIMITED
+    self.deep_regen_allowed = CP_SP is not None and bool(CP_SP.safetyParam & deep_flag)
     self.regen_mass_kg = FORD_REGEN_MASS_KG.get(CP.carFingerprint if CP is not None else None, FORD_REGEN_MASS_DEFAULT_KG)
 
   def _regen(self, CS, accel, gas, accel_due_to_pitch):

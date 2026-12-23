@@ -55,9 +55,12 @@ def apply_ford_ext_params(ret: structs.CarParams, alpha_long: bool, fingerprint)
 
 
 def apply_regen_safety_param(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
-  """Deep regen coasting needs the live pack limit, or a car with its own floor, to ask the panda for the deeper floor."""
-  deep_capable = CP.flags & FORD_FLAG_BP_CHARGING_DATA or CP.carFingerprint in FORD_REGEN_CAR_FLOOR
-  if CP.brand == "ford" and deep_capable and int(params_dict.get("BPLongRegenBlend", 0) or 0) == 1:
+  """Deep regen coasting needs a car with its own floor, or a BEV that reports the live pack limit."""
+  if CP.brand != "ford" or int(params_dict.get("BPLongRegenBlend", 0) or 0) != 1:
+    return
+  if CP.carFingerprint in FORD_REGEN_CAR_FLOOR:
+    CP_SP.safetyParam |= FordSafetyFlagsBP.REGEN_BLEND_LIMITED
+  elif CP.flags & FORD_FLAG_BP_CHARGING_DATA:
     CP_SP.safetyParam |= FordSafetyFlagsBP.REGEN_BLEND
 
 
