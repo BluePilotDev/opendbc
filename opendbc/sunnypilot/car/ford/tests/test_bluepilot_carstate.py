@@ -116,6 +116,21 @@ class TestCarStateExt(unittest.TestCase):
         self.assertEqual((bp["hybridBattery"]["thermalDataAvailable"], bp["hybridBattery"]["packTempC"], bp["hybridBattery"]["coolantTempC"]),
                          (True, 31.5, 24.0))
 
+  def test_lightning_regen_limit_follows_the_wheel_torque_limit(self):
+    car = CAR.FORD_F_150_LIGHTNING_MK1
+    CP, CS = _car_state(car, (0x365,))
+    parsers = CS.get_can_parsers(CP, structs.CarParamsSP())
+    pt = parsers[Bus.pt].bus
+    packer = CANPacker(DBC[car][Bus.pt])
+    CS.update(parsers)
+    self.assertEqual(CS.bp.regen_power_limit_kw, 0.0)  # nothing received: no regen
+    msgs = [packer.make_can_msg("BrakeSysFeatures", pt, {"Veh_V_ActlBrk": 108}),
+            packer.make_can_msg("VehicleOperatingModes", pt, {"PrplWhlRgenMn_Tq_Actl": -1310})]
+    for p in parsers.values():
+      p.update([(1, msgs)])
+    ret, _ = CS.update(parsers)
+    self.assertAlmostEqual(CS.bp.regen_power_limit_kw, 1310 / 0.39 * ret.vEgo / 1000, delta=0.5)
+
   def test_pack_sensor_fault_and_unknown_codes_read_as_unavailable(self):
     for raw in (1022, 1023):  # BattTrac_Te_Actl "Unknown" and "Fault"
       with self.subTest(raw=raw):

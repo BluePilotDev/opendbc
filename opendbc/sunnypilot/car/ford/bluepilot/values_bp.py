@@ -18,5 +18,10 @@ FORD_REGEN_CAR_FLOOR = {'FORD_F_150_LIGHTNING_MK1': -0.8}
 FORD_REGEN_MASS_KG = {
   'FORD_MUSTANG_MACH_E_MK1': 2300.,
   'FORD_MUSTANG_MACH_E_MK1_5': 2300.,
+  'FORD_F_150_LIGHTNING_MK1': 3100.,
 }
 FORD_REGEN_MASS_DEFAULT_KG = 3000.
+
+# Cars without the pack limit message whose regen wheel-torque limit (PrplWhlRgenMn_Tq_Actl) shrinks as the pack
+# fills: wheel radius (m) turns it into the charge power the pack takes. Lightning: seen on one truck at 90-99.5%.
+FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M = {'FORD_F_150_LIGHTNING_MK1': 0.39}
