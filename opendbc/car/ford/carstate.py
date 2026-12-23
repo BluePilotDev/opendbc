@@ -1,18 +1,31 @@
+import math
+
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.values import DBC, CarControllerParams, FordFlags
 from opendbc.car.interfaces import CarStateBase
+from opendbc.bluepilot_lateral.host_types import PscmStatus  # BluePilot
+from opendbc.bluepilot_lateral.core.strategy import limit_status_on_0x417  # BluePilot
+from opendbc.bluepilot_lateral.core.values_ext import firmware_control  # BluePilot
 
 from opendbc.sunnypilot.car.ford.mads import MadsCarState
 from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import CarStateExt as BluePilotCarStateExt, can_messages, \
   CLUSTER_MIN_SPEED, CLUSTER_SPEED_HYST_GAP  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.carstate_ext import CarStateExt  # BluePilot (bp-full): Edge MK2
+from opendbc.sunnypilot.car.ford.bluepilot.mads_main_off import MadsMainOffExt  # BluePilot (bp-full): TRON main ends MADS
 
 ButtonType = structs.CarState.ButtonEvent.Type
 GearShifter = structs.CarState.GearShifter
 TransmissionType = structs.CarParams.TransmissionType
+# BluePilot: the brake module's compensated yaw rate (BrakeSnData_3, 0x077), the yaw every steering module run steers on.
+# The brake module's first frames after it starts carry every signal at its top (raw 0xFFE, +74.96 deg/s): no sample
+YAW_RATE_077_NO_SAMPLE = 0xFFE * 0.03663 - 75 - 0.01  # deg/s: at or above it, the power-up pattern
+# BluePilot: the module's limit status on 0x417 is sent on every change and once a second (period 1000 ms;
+# on a logged drive at most 1.04 s between frames): once its last frame is
+# three periods old the module has stopped sending it, and the status is not known
+PSCM_LIMIT_417_MAX_AGE_FRAMES = 300                    # 3 s
 
 
 class CarState(CarStateBase, MadsCarState, CarStateExt):
@@ -21,6 +34,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     MadsCarState.__init__(self, CP, CP_SP)
     CarStateExt.__init__(self, CP, CP_SP)  # BluePilot (bp-full): Edge MK2
     self.bp = BluePilotCarStateExt(CP)  # BluePilot (bp-full)
+    self.bp_mads_main_off = MadsMainOffExt(CP)  # BluePilot (bp-full): TRON main ends MADS
+    self.steering_tx_blocked = 0  # BluePilot: steering frames the panda refused, counted by CarInterface.update
+    self.steering_returns: list[tuple[bytes, bool]] = []  # BluePilot: steering frames returned (on the bus or refused)
     self.cluster_min_speed, self.cluster_speed_hyst_gap = CLUSTER_MIN_SPEED, CLUSTER_SPEED_HYST_GAP  # BluePilot (bp-full)
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
     if CP.transmissionType == TransmissionType.automatic:
@@ -28,6 +44,27 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
 
     self.distance_button = 0
     self.lc_button = 0
+    self.pscm_status = None  # BluePilot: set on cars whose steering module reports its status (CAN FD)
+    # BluePilot: the module's limit status where it is sent on 0x417 rather than 0x3CC (the 2020-24 Explorer's programs,
+    # bluepilot_lateral core/strategy.py limit_status_on_0x417); None until its first frame and on every other car
+    self.pscm_limit = None
+    # BluePilot (bp-full): the module's lane-centering status (LatCtlSte_D_Stat's values) for openpilot's own
+    # Lane_Assist_Data1 (sunnypilot/car/ford/bluepilot/lka_ext.py): 0x3CC on CAN FD, 0x417 where the module sends it
+    # there (held and aged out as the limit status); None until known and on every other car
+    self.pscm_lc_state = None
+    self.limit_status_0x417 = not CP.flags & FordFlags.CANFD and limit_status_on_0x417(CP)
+    self._limit_417_ts, self._limit_417_age = 0, PSCM_LIMIT_417_MAX_AGE_FRAMES
+    # BluePilot: with firmware control selected at car start (startup bit 6), the yaw rate the band on its rows without
+    # path angle is measured on, as the panda measures it (modes/ford.h): the last 0x077 sample that carries a value,
+    # held over a late or no-value frame as the panda holds its measurement; 0 before any, and always 0 without it.
+    # The panda divides each sample by the speed it holds when the frame arrives, and 0x077 and the speed (0x415) each
+    # come every 20 ms, about 10 ms apart: yaw_rate_meas_speeds are the speeds it can have used for this sample, the
+    # speed before and after the frames that brought it (one when no speed frame came with it)
+    self.yaw_rate_meas = 0.0
+    self.yaw_rate_meas_speeds: tuple[float, ...] = (0.0,)
+    self._speed_ts, self._speed_last = 0, 0.0
+    self._yaw_077_meas_ts = 0
+    self.yaw_rate_077 = firmware_control(CP_SP.safetyParam)  # BluePilot: 0x077 is parsed (get_can_parsers)
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -70,6 +107,30 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     if self.CP.flags & FordFlags.CANFD:
       # this signal is always 0 on non-CAN FD cars
       ret.steerFaultTemporary |= cp.vl["Lane_Assist_Data3_FD1"]["LatCtlSte_D_Stat"] not in (1, 2, 3)
+      # BluePilot: the steering module's whole lane-centering status, for the lateral controller
+      self.pscm_status = PscmStatus.from_can(cp.vl["Lane_Assist_Data3_FD1"])
+    if self.yaw_rate_077:
+      ts_077 = cp.ts_nanos["BrakeSnData_3"]["VehYawComp_W_Actl"]
+      yaw_077 = cp.vl["BrakeSnData_3"]["VehYawComp_W_Actl"]
+      ts_speed = cp.ts_nanos["BrakeSysFeatures"]["Veh_V_ActlBrk"]
+      if ts_077 != 0 and ts_077 != self._yaw_077_meas_ts and yaw_077 < YAW_RATE_077_NO_SAMPLE:
+        self.yaw_rate_meas = math.radians(yaw_077)
+        came_with = ts_speed != self._speed_ts and self._speed_ts != 0
+        self.yaw_rate_meas_speeds = (self._speed_last, ret.vEgoRaw) if came_with else (ret.vEgoRaw,)
+      self._yaw_077_meas_ts = ts_077
+      if ts_speed != self._speed_ts:
+        self._speed_ts, self._speed_last = ts_speed, ret.vEgoRaw
+    if self.limit_status_0x417:
+      # BluePilot: 0x417 byte 2, sent on every change and once a second, so the value held between its frames is exact;
+      # none once its last frame is PSCM_LIMIT_417_MAX_AGE_FRAMES old (the module stopped sending it)
+      ts_417 = cp.ts_nanos["TrailerAid_Data2"]["LatCtlLim_D_Stat_417"]
+      self._limit_417_age = 0 if ts_417 != self._limit_417_ts else self._limit_417_age + 1
+      self._limit_417_ts = ts_417
+      self.pscm_limit = int(cp.vl["TrailerAid_Data2"]["LatCtlLim_D_Stat_417"]) \
+        if ts_417 != 0 and self._limit_417_age < PSCM_LIMIT_417_MAX_AGE_FRAMES else None
+      self.pscm_lc_state = int(cp.vl["TrailerAid_Data2"]["LatCtlSte_D_Stat_417"]) if self.pscm_limit is not None else None  # bp-full
+    elif self.CP.flags & FordFlags.CANFD:
+      self.pscm_lc_state = int(cp.vl["Lane_Assist_Data3_FD1"]["LatCtlSte_D_Stat"])  # BluePilot (bp-full)
 
     # cruise state
     is_metric = cp.vl["INSTRUMENT_PANEL"]["METRIC_UNITS"] == 1 if not self.CP.flags & FordFlags.CANFD else self.bp.canfd_is_metric(cp_cam)  # BluePilot
@@ -81,6 +142,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.accFaulted = cp.vl["EngBrakeData"]["CcStat_D_Actl"] in (1, 2)
     if not self.CP.openpilotLongitudinalControl:
       ret.accFaulted = ret.accFaulted or cp_cam.vl["ACCDATA"]["CmbbDeny_B_Actl"] == 1
+    self.bp_mads_main_off.update_carstate(ret, cp)  # BluePilot (bp-full): TRON main in MADS hides the truck's engage
 
     # gear
     if self.CP.transmissionType == TransmissionType.automatic:
@@ -127,6 +189,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # Stock values from IPMA so that we can retain some stock functionality
     self.acc_tja_status_stock_values = cp_cam.vl["ACCDATA_3"]
     self.lkas_status_stock_values = cp_cam.vl["IPMA_Data"]
+    self.lka_stock_values = cp_cam.vl["Lane_Assist_Data1"]  # BluePilot (bp-full): lka_ext.py
 
     MadsCarState.update_mads(self, ret, can_parsers)
     self.bp.update(ret, ret_sp, cp, cp_cam)  # BluePilot (bp-full): cruise buttons, posted limit, hybrid values
@@ -135,6 +198,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       *create_button_events(self.distance_button, prev_distance_button, {1: ButtonType.gapAdjustCruise}),
       *create_button_events(self.lc_button, prev_lc_button, {1: ButtonType.lkas}),
       *self.bp.button_events,  # BluePilot (bp-full)
+      *self.bp_mads_main_off.button_events,  # BluePilot (bp-full): TRON main ends MADS when the truck refuses
     ]
     return ret, ret_sp
 
@@ -143,6 +207,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     pt_messages, cam_messages = can_messages(CP)  # BluePilot (bp-full): its optional messages, before anything reads them
     if CP.flags & FordFlags.ALT_STEER_ANGLE:  # BluePilot (bp-full): Edge MK2
       pt_messages += CarStateExt.alt_steer_angle_messages()
+    if not CP.flags & FordFlags.CANFD and limit_status_on_0x417(CP):  # BluePilot: optional, never required to arrive
+      pt_messages.append(("TrailerAid_Data2", float('nan')))
+    if firmware_control(CP_SP.safetyParam):  # BluePilot: required with firmware control only, as the panda requires it
+      pt_messages.append(("BrakeSnData_3", 50))
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CanBus(CP).main),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_messages, CanBus(CP).camera),

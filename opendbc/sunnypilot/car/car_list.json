@@ -535,6 +535,17 @@
     ],
     "package": "Co-Pilot360 Assist+"
   },
+  "Ford Bronco Sport 2025-26": {
+    "platform": "FORD_BRONCO_SPORT_MK1_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Bronco Sport",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist+"
+  },
   "Ford Edge 2019-24": {
     "platform": "FORD_EDGE_MK2",
     "make": "Ford",
@@ -631,6 +642,17 @@
     ],
     "package": "Co-Pilot360 Assist 2.0"
   },
+  "Ford Expedition 2025-26": {
+    "platform": "FORD_EXPEDITION_MK5_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Expedition",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist 2.0"
+  },
   "Ford Explorer 2020-24": {
     "platform": "FORD_EXPLORER_MK6",
     "make": "Ford",
@@ -644,6 +666,17 @@
       "2024"
     ],
     "package": "Co-Pilot360 Assist+"
+  },
+  "Ford Explorer 2025-26": {
+    "platform": "FORD_EXPLORER_MK6_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Explorer",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist 2.0"
   },
   "Ford Explorer Hybrid 2020-24": {
     "platform": "FORD_EXPLORER_MK6",
@@ -671,6 +704,18 @@
     ],
     "package": "Co-Pilot360 Assist 2.0"
   },
+  "Ford F-150 2024-26": {
+    "platform": "FORD_F_150_MK14_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "F-150",
+    "year": [
+      "2024",
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist 2.0"
+  },
   "Ford F-150 Hybrid 2021-23": {
     "platform": "FORD_F_150_MK14",
     "make": "Ford",
@@ -693,6 +738,19 @@
       "2023",
       "2024",
       "2025"
+    ],
+    "package": "Co-Pilot360 Assist 2.0"
+  },
+  "Ford F-Series Super Duty 2023-26": {
+    "platform": "FORD_F_SUPER_DUTY_MK5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "F-Series Super Duty",
+    "year": [
+      "2023",
+      "2024",
+      "2025",
+      "2026"
     ],
     "package": "Co-Pilot360 Assist 2.0"
   },
@@ -804,6 +862,17 @@
     ],
     "package": "Co-Pilot360 Assist"
   },
+  "Ford Maverick 2025-26": {
+    "platform": "FORD_MAVERICK_MK1_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Maverick",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist"
+  },
   "Ford Maverick Hybrid 2022": {
     "platform": "FORD_MAVERICK_MK1",
     "make": "Ford",
@@ -825,6 +894,17 @@
     ],
     "package": "Co-Pilot360 Assist"
   },
+  "Ford Maverick Hybrid 2025-26": {
+    "platform": "FORD_MAVERICK_MK1_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Maverick Hybrid",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist"
+  },
   "Ford Mondeo 2014-22": {
     "platform": "FORD_MONDEO_MK5",
     "make": "Ford",
@@ -843,6 +923,18 @@
     ],
     "package": "Adaptive Cruise Control with Lane Centering"
   },
+  "Ford Mustang 2024-26": {
+    "platform": "FORD_MUSTANG_MK7",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Mustang",
+    "year": [
+      "2024",
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist 2.0"
+  },
   "Ford Mustang Mach-E 2021-24": {
     "platform": "FORD_MUSTANG_MACH_E_MK1",
     "make": "Ford",
@@ -856,6 +948,17 @@
     ],
     "package": "All"
   },
+  "Ford Mustang Mach-E 2025-26": {
+    "platform": "FORD_MUSTANG_MACH_E_MK1_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Mustang Mach-E",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "All"
+  },
   "Ford Ranger 2024": {
     "platform": "FORD_RANGER_MK2",
     "make": "Ford",
@@ -865,6 +968,17 @@
       "2024"
     ],
     "package": "Adaptive Cruise Control with Lane Centering"
+  },
+  "Ford Transit 2025-26": {
+    "platform": "FORD_TRANSIT_MK4_5",
+    "make": "Ford",
+    "brand": "ford",
+    "model": "Transit",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Assist 2.0"
   },
   "Genesis G70 2018": {
     "platform": "GENESIS_G70",
@@ -1692,6 +1806,17 @@
     ],
     "package": "Highway Driving Assist"
   },
+  "Hyundai Ioniq 5 N (with HDA II) 2024-25": {
+    "platform": "HYUNDAI_IONIQ_5",
+    "make": "Hyundai",
+    "brand": "hyundai",
+    "model": "Ioniq 5 N (with HDA II)",
+    "year": [
+      "2024",
+      "2025"
+    ],
+    "package": "Highway Driving Assist II"
+  },
   "Hyundai Ioniq 6 (with HDA II) 2023-24": {
     "platform": "HYUNDAI_IONIQ_6",
     "make": "Hyundai",
@@ -2124,6 +2249,17 @@
     ],
     "package": "All"
   },
+  "Hyundai Tucson Plug-in Hybrid (without HDA II) 2025-26": {
+    "platform": "HYUNDAI_TUCSON_4TH_GEN",
+    "make": "Hyundai",
+    "brand": "hyundai",
+    "model": "Tucson Plug-in Hybrid (without HDA II)",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Smart Cruise Control (SCC)"
+  },
   "Hyundai Veloster 2019-20": {
     "platform": "HYUNDAI_VELOSTER",
     "make": "Hyundai",
@@ -2188,6 +2324,17 @@
     "model": "Carnival (China only)",
     "year": [
       "2023"
+    ],
+    "package": "Smart Cruise Control (SCC)"
+  },
+  "Kia Carnival (without HDA II) 2025-26": {
+    "platform": "KIA_CARNIVAL_4TH_GEN",
+    "make": "Kia",
+    "brand": "hyundai",
+    "model": "Carnival (without HDA II)",
+    "year": [
+      "2025",
+      "2026"
     ],
     "package": "Smart Cruise Control (SCC)"
   },
@@ -2302,6 +2449,17 @@
       "2019"
     ],
     "package": "No Smart Cruise Control (Non-SCC)"
+  },
+  "Kia K4 (without HDA II) 2025-26": {
+    "platform": "KIA_K4_2025",
+    "make": "Kia",
+    "brand": "hyundai",
+    "model": "K4 (without HDA II)",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Smart Cruise Control (SCC)"
   },
   "Kia K5 2021-24": {
     "platform": "KIA_K5_2021",
@@ -2980,6 +3138,17 @@
     ],
     "package": "Co-Pilot360 Plus"
   },
+  "Lincoln Aviator 2025-26": {
+    "platform": "FORD_EXPLORER_MK6_5",
+    "make": "Lincoln",
+    "brand": "ford",
+    "model": "Aviator",
+    "year": [
+      "2025",
+      "2026"
+    ],
+    "package": "Co-Pilot360 Plus"
+  },
   "Lincoln Aviator Plug-in Hybrid 2020-24": {
     "platform": "FORD_EXPLORER_MK6",
     "make": "Lincoln",
@@ -2991,6 +3160,17 @@
       "2022",
       "2023",
       "2024"
+    ],
+    "package": "Co-Pilot360 Plus"
+  },
+  "Lincoln Navigator 2025-26": {
+    "platform": "FORD_EXPEDITION_MK5_5",
+    "make": "Lincoln",
+    "brand": "ford",
+    "model": "Navigator",
+    "year": [
+      "2025",
+      "2026"
     ],
     "package": "Co-Pilot360 Plus"
   },

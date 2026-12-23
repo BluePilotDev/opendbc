@@ -7,9 +7,10 @@ from opendbc.can import CANDefine, CANPacker, CANParser
 from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.ford.interface import CarInterface
-from opendbc.car.ford.values import CAR
+from opendbc.car.ford.values import CAR, FordFlags
 from opendbc.car.ford import fordcan
 from opendbc.sunnypilot.car.ford.bluepilot.icbm import DRIVER_BUTTON_SIGNALS, IcbmExt, drop_held_set_buttons, press_allowed
+from opendbc.sunnypilot.car.ford.bluepilot.mads_main_off import MadsMainOffExt
 
 SendButtonState = structs.IntelligentCruiseButtonManagement.SendButtonState
 DBC = "ford_lincoln_base_pt"
@@ -41,6 +42,12 @@ def decode(msg):
   parser = CANParser(DBC, [("Steering_Data_FD1", 10)], bus)
   parser.update([(0, [(address, dat, bus)])])
   return parser.vl["Steering_Data_FD1"]
+
+
+# the 16-byte platforms: the two with FW fingerprints, and those chosen in the vehicle list only
+TRON_PLATFORMS = {CAR.FORD_F_150_MK14_5, CAR.FORD_EXPLORER_MK6_5, CAR.FORD_BRONCO_SPORT_MK1_5, CAR.FORD_EXPEDITION_MK5_5,
+                  CAR.FORD_F_SUPER_DUTY_MK5, CAR.FORD_MAVERICK_MK1_5, CAR.FORD_MUSTANG_MK7, CAR.FORD_MUSTANG_MACH_E_MK1_5,
+                  CAR.FORD_TRANSIT_MK4_5}
 
 
 class TestIcbmExt(unittest.TestCase):
@@ -120,6 +127,23 @@ class TestDropHeldSetButtons(unittest.TestCase):
           self.assertEqual(out, clean)
           self.assertEqual((out[pressed], out["CcAslButtnSetIncPress"], out["CcAslButtnSetDecPress"], out["TurnLghtSwtch_D_Stat"]), (1, 0, 0, 1))
 
+  def test_the_tron_off_press_loses_a_held_set_button_and_nothing_else(self):
+    # the Off press that ends MADS on a TRON Ford (mads_main_off.py) copies the driver's buttons too
+    for held in ({}, {"CcAslButtnSetIncPress": 1}, {"CcAslButtnSetDecPress": 1}):
+      with self.subTest(held=held):
+        ext = MadsMainOffExt(NS(flags=FordFlags.TRON))
+        CC, CC_SP = NS(enabled=False), NS(mads=NS(enabled=True))
+        CS = NS(buttons_stock_values=stock_buttons(TurnLghtSwtch_D_Stat=1, **held))
+        self.assertEqual(ext.update_controller(CC, CC_SP, CS, self.packer, CAN, 0), [])  # MADS only, not armed yet
+        for main, cc_stat in ((1, 3), (0, 4)):  # main pressed in standby, let go, and the truck engaged its ACC
+          ext.update_carstate(structs.CarState(), NS(vl={"Steering_Data_FD1": {"CcButtnOnOffPress": main}, "EngBrakeData": {"CcStat_D_Actl": cc_stat}}))
+        sent = ext.update_controller(CC, CC_SP, CS, self.packer, CAN, 0)
+        self.assertEqual(sorted(m[2] for m in sent), [CAN.main, CAN.camera])
+        self.assertEqual(any(decode(m)["CcAslButtnSetIncPress"] or decode(m)["CcAslButtnSetDecPress"] for m in sent), bool(held))
+        for m in drop_held_set_buttons(sent):
+          out = decode(m)
+          self.assertEqual((out["CcButtnOffPress"], out["CcAslButtnSetIncPress"], out["CcAslButtnSetDecPress"], out["TurnLghtSwtch_D_Stat"]), (1, 0, 0, 1))
+
   def test_other_messages_are_untouched(self):
     other = [CanData(0x186, b"\xff" * 8, 0), CanData(0x3CA, b"\xff" * 8, 0)]
     self.assertEqual(drop_held_set_buttons(other), other)
@@ -193,11 +217,12 @@ class TestCarControllerButtons(unittest.TestCase):
 
 class TestFordIcbmAvailable(unittest.TestCase):
   def test_every_ford_is_icbm_available(self):
+    # every Ford but the 16-byte platforms (FordFlags.TRON), where the set-speed presses have not been tried
     for car in CAR:
       with self.subTest(car=car):
         CP = CarInterface.get_params(car, gen_empty_fingerprint(), [], False, False, False)
         CP_SP = CarInterface.get_params_sp(CP, car, gen_empty_fingerprint(), [], False, False, False)
-        self.assertTrue(CP_SP.intelligentCruiseButtonManagementAvailable)
+        self.assertEqual(CP_SP.intelligentCruiseButtonManagementAvailable, car not in TRON_PLATFORMS)
 
   def test_one_get_params_sp(self):
     # a clean upstream merge that adds its own Ford _get_params_sp would silently replace one of the two

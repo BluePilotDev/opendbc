@@ -129,8 +129,9 @@ class TestSending(unittest.TestCase):
 
 
 class TestStartupBit(unittest.TestCase):
-  def bit(self, params_dict, canfd=True, brand="ford"):
-    CP = CarParams(brand=brand, flags=int(FordFlags.CANFD) if canfd else 0, safetyConfigs=[CarParams.SafetyConfig()])
+  def bit(self, params_dict, canfd=True, brand="ford", tron=False):
+    flags = (int(FordFlags.CANFD) if canfd else 0) | (int(FordFlags.TRON) if tron else 0)
+    CP = CarParams(brand=brand, flags=flags, safetyConfigs=[CarParams.SafetyConfig()])
     apply_lane_change_safety_param(CP, params_dict)
     return CP.safetyConfigs[-1].safetyParam & FORD_SAFETY_BP_LANE_CHANGE_UI
 
@@ -148,6 +149,11 @@ class TestStartupBit(unittest.TestCase):
     on = {"send_hands_free_cluster_msg": True, "BPLaneChangeCluster": True}
     self.assertFalse(self.bit(on, canfd=False))
     self.assertFalse(self.bit(on, brand="toyota"))
+
+  def test_not_on_the_16_byte_fords(self):
+    # the TRON TX set in modes/ford.h has no 0x4D6: the panda would refuse every frame
+    on = {"send_hands_free_cluster_msg": True, "BPLaneChangeCluster": True}
+    self.assertFalse(self.bit(on, tron=True))
 
 
 class TestHudGating(unittest.TestCase):

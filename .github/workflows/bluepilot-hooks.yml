@@ -24,3 +24,8 @@ jobs:
         fetch-depth: 0  # full history: the check diffs against the merge base with master
     - run: git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
     - run: python3 .github/bluepilot_hooks.py origin/master
+    # the library pointer must be on the library's main (BluePilotDev/bluepilot#520); read from the tree, no submodule checkout
+    - run: python3 -m unittest discover -s .github -p 'test_bp_*.py'
+    - run: python3 .github/bp_pin_check.py
+      env:
+        GITHUB_TOKEN: ${{ github.token }}  # read-only; raises the API rate limit for the compare call

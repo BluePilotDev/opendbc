@@ -93,7 +93,10 @@ def fingerprint(can_recv: CanRecvCallable, can_send: CanSendCallable, set_obd_mu
 
   start_time = time.monotonic()
   if not skip_fw_query:
-    if cached_params is not None and cached_params.brand != "mock" and len(cached_params.carFw) > 0 and \
+    # BluePilot: never a Ford's from the cache, but under process replay: its steering module's software (the row's key)
+    # changes over the air, and a replayed route has only its own CarParams (REPLAY=1; REPLAY=0 is not replay)
+    if cached_params is not None and cached_params.brand != "mock" and (cached_params.brand != "ford" or os.environ.get("REPLAY", "0") != "0") and \
+       len(cached_params.carFw) > 0 and \
        (cached_params.carVin != VIN_UNKNOWN or os.environ.get("REPLAY")) and not disable_fw_cache:
       carlog.warning("Using cached CarParams")
       vin_rx_addr, vin_rx_bus, vin = -1, -1, cached_params.carVin
