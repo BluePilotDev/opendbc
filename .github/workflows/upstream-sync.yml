@@ -49,9 +49,11 @@ env:
 
 jobs:
   sync:
-    # a cheap first gate for comments and opened PRs; bp_sync.py checks the exact text, the commenter and the PR
+    # a cheap first gate for comments and opened PRs; bp_sync.py checks the exact text, the commenter and the PR. Either owner
+    # runs it: the repo moves from ford-op to BluePilotDev (BluePilotDev/bluepilot#816); any other fork skips it
     if: >-
-      github.repository == 'ford-op/opendbc' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      (github.repository == 'ford-op/opendbc' || github.repository == 'BluePilotDev/opendbc') &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '@bluepilot-sync review')) ||
       (github.event_name == 'pull_request_target' &&
       (github.event.pull_request.head.ref == 'sync/resolve-bp-opendbc' || github.event.pull_request.head.ref == 'sync/resolve-bp-full')))
