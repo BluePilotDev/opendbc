@@ -4,15 +4,20 @@ Replaces upstream's UI block in opendbc/car/ford/carcontroller.py on every Ford:
 change, ACCDATA_3 at 5 Hz or on a change, with BP7's builders (bluepilot/fordcan_ext.py) and BP7's
 distance-bar window, and on CAN FD the lane-change display (lane_change_ui.py). Settings come from
 CarControlSP.params.
+
+With send_cluster_alert_chime on (not in BP7), the hands-on-wheel message comes with its chime for openpilot's critical
+alerts: a steerRequired alert with a warning sound, for as long as it is up.
 """
 from opendbc.car.ford.values import CarControllerParams, FordFlags
 from opendbc.sunnypilot.car.ford.bluepilot import fordcan_ext
 from opendbc.sunnypilot.car.ford.bluepilot.lane_change_ui import FORD_SAFETY_BP_LANE_CHANGE_UI, LANE_CHANGE_PARAMS, LaneChangeUi
 from opendbc.sunnypilot.car.ford.bluepilot.published import published_bool
+from opendbc.sunnypilot.car.ford.bluepilot.wheel_alert_ext import CRITICAL, wanted
 
 # setting: BP7's default when the host doesn't publish it
 HUD_PARAMS = {
   "send_hands_free_cluster_msg": False,
+  "send_cluster_alert_chime": False,
   **LANE_CHANGE_PARAMS,
 }
 BARS_WINDOW = 400  # frames the distance bars stay shown after a change (BP7: <= 400, so 401 frames)
@@ -24,6 +29,7 @@ class HudExt:
     self.main_on_last = False
     self.lkas_enabled_last = False
     self.steer_alert_last = False
+    self.chime_last = False
     self.lead_distance_bars_last = None
     self.send_bars_last = False
     self.send_bars_ts_last = 0
@@ -36,9 +42,13 @@ class HudExt:
     # the BlueCruise display is CAN FD only
     hands_free = bool(self.CP.flags & FordFlags.CANFD) and published_bool(CC_SP, "send_hands_free_cluster_msg", HUD_PARAMS)
 
-    send_ui = (self.main_on_last != main_on) or (self.lkas_enabled_last != CC.latActive) or (self.steer_alert_last != steer_alert)
+    chime = published_bool(CC_SP, "send_cluster_alert_chime", HUD_PARAMS) and wanted(hud_control)[0] == CRITICAL
+
+    send_ui = (self.main_on_last != main_on) or (self.lkas_enabled_last != CC.latActive) or (self.steer_alert_last != steer_alert) or \
+              (self.chime_last != chime)
     if (frame % CarControllerParams.LKAS_UI_STEP) == 0 or send_ui:
-      can_sends.append(fordcan_ext.create_lkas_ui_msg(packer, CAN, steer_alert, hud_control, CS.lkas_status_stock_values, CC.latActive))
+      can_sends.append(fordcan_ext.create_lkas_ui_msg(packer, CAN, steer_alert, hud_control, CS.lkas_status_stock_values, CC.latActive,
+                                                      chime))
 
     send_bars = False
     if hud_control.leadDistanceBars != self.lead_distance_bars_last:
@@ -58,6 +68,7 @@ class HudExt:
     self.main_on_last = main_on
     self.lkas_enabled_last = CC.latActive
     self.steer_alert_last = steer_alert
+    self.chime_last = chime
     self.lead_distance_bars_last = hud_control.leadDistanceBars
     self.send_bars_last = send_bars
 

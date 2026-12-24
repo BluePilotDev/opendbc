@@ -93,7 +93,8 @@ def create_acc_ui_msg(packer, CAN: CanBus, CP, main_on: bool, enabled: bool, fcw
   return packer.make_can_msg("ACCDATA_3", CAN.main, values)
 
 
-def create_lkas_ui_msg(packer, CAN: CanBus, steer_alert: bool, hud_control, stock_values: dict, lat_active: bool = True):
+def create_lkas_ui_msg(packer, CAN: CanBus, steer_alert: bool, hud_control, stock_values: dict, lat_active: bool = True,
+                       chime: bool = False):
   """Upstream's IPMA/LKAS cluster status (IPMA_Data) as BP7 sends it: each lane line on its own
   (departure, visible, else Suppress), whether or not openpilot is engaged.
 
@@ -131,4 +132,6 @@ def create_lkas_ui_msg(packer, CAN: CanBus, steer_alert: bool, hud_control, stoc
   if not lat_active:
     # the panda blocks the camera's IPMA_Data: repeat its status so the cluster follows the LKA button
     values.update({s: stock_values[s] for s in ("LaActvStats_D_Dsply", "LaHandsOff_D_Dsply")})
+  if chime:  # openpilot's own critical alert (hud_ext.py), also once it has stopped steering
+    values["LaHandsOff_D_Dsply"] = 2  # Level2 (w/ chime)
   return packer.make_can_msg("IPMA_Data", CAN.main, values)
