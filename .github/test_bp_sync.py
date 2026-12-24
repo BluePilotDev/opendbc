@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BluePilot: the upstream sync job's decisions (.github/bp_sync.py, ford-op/opendbc#136), run against throwaway git repos.
+"""BluePilot: the upstream sync job's decisions (.github/bp_sync.py, BluePilotDev/opendbc#136), run against throwaway git repos.
 Run by the bluepilot-hooks job: python3 -m unittest discover -s .github -p 'test_bp_*.py'"""
 import importlib.util
 import json
@@ -348,6 +348,10 @@ class TestBody(unittest.TestCase):
     self.assertNotIn("How to resolve", self.body())
 
 
+# the job names the repo it runs in, never a fixed owner: a move needs no code change (BluePilotDev/bluepilot#816)
+OWNERS = ("BluePilotDev/opendbc", "fork/opendbc")
+
+
 class FakeGh:
   """gh with canned answers; every call is recorded."""
   def __init__(self, open_prs=None, merged=(), comments=None, view=None, head="", checks=None, labels=(), body=""):
@@ -559,6 +563,18 @@ class TestSyncJob(unittest.TestCase):
                              "--add-assignee", "alice", "--add-assignee", "bob"))
     self.assertEqual(json.loads(out["review"])["conflicts"], ["shared.py"])
 
+  def test_every_call_and_link_names_the_repo_it_runs_in(self):
+    for repo, other in zip(OWNERS, reversed(OWNERS), strict=True):
+      with self.subTest(repo=repo), mock.patch.object(bp_sync, "REPO", repo):
+        self.conflict()
+        fake = FakeGh()
+        self.sync(fake)
+        self.assertNotIn(other, json.dumps(fake.calls))
+        body = fake.did("pr", "create", "-R", repo)[0][-1]
+        label = fake.did("label", "create", bp_sync.CONFLICT, "-R", repo)[0][-1]
+        self.assertEqual(body.count(f"{repo}#136"), 1)
+        self.assertEqual(label.count(f"{repo}#136"), 1)
+
   def test_update_while_open_edits_the_same_pr_and_reviews_again(self):
     self.conflict()
     old = {"user": {"login": bp_sync.BOT_LOGIN}, "body": f"{bp_sync.marker(self.u, self.i)}\n❌ Do not merge: x", "id": 1}
@@ -684,6 +700,13 @@ class TestMergeStep(unittest.TestCase):
         self.assertEqual(len(merged), 1)
         self.assertTrue({"--merge", "--admin"} <= set(merged[0]))
         self.assertEqual(merged[0][merged[0].index("--match-head-commit") + 1], "a" * 40)
+
+  def test_the_merge_names_the_repo_it_runs_in(self):
+    for repo, other in zip(OWNERS, reversed(OWNERS), strict=True):
+      with self.subTest(repo=repo), mock.patch.object(bp_sync, "REPO", repo):
+        fake = self.merge(self.GOOD)
+        self.assertNotIn(other, json.dumps(fake.calls))
+        self.assertEqual(fake.did("pr", "merge", "5", "-R", repo)[0][-1].count(f"{repo}#136"), 1)
 
   def test_a_do_not_merge_review_posted_during_the_wait_holds(self):
     fake = self.merge(self.GOOD, after="❌ Do not merge: `a.py` loses a hook.")
