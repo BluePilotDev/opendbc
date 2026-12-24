@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BluePilot: the upstream sync job's decisions (.github/bp_sync.py, ford-op/opendbc#136), run against throwaway git repos.
+"""BluePilot: the upstream sync job's decisions (.github/bp_sync.py, BluePilotDev/opendbc#136), run against throwaway git repos.
 Run by the bluepilot-hooks job: python3 -m unittest discover -s .github -p 'test_bp_*.py'"""
 import importlib.util
 import json
@@ -355,8 +355,8 @@ class TestBody(unittest.TestCase):
     self.assertNotIn("How to resolve", self.body())
 
 
-# the repo moves from ford-op to BluePilotDev (BluePilotDev/bluepilot#816): the job works under either owner
-OWNERS = ("ford-op/opendbc", "BluePilotDev/opendbc")
+# the job names the repo it runs in, never a fixed owner: a move needs no code change (BluePilotDev/bluepilot#816)
+OWNERS = ("BluePilotDev/opendbc", "fork/opendbc")
 
 
 class FakeGh:
@@ -578,7 +578,7 @@ class TestSyncJob(unittest.TestCase):
                              "--add-assignee", "alice", "--add-assignee", "bob"))
     self.assertEqual(json.loads(out["review"])["conflicts"], ["shared.py"])
 
-  def test_under_either_owner_every_call_and_link_names_this_repo(self):
+  def test_every_call_and_link_names_the_repo_it_runs_in(self):
     for repo, other in zip(OWNERS, reversed(OWNERS), strict=True):
       with self.subTest(repo=repo), mock.patch.object(bp_sync, "REPO", repo):
         self.conflict()
@@ -716,7 +716,7 @@ class TestMergeStep(unittest.TestCase):
         self.assertTrue({"--merge", "--admin"} <= set(merged[0]))
         self.assertEqual(merged[0][merged[0].index("--match-head-commit") + 1], "a" * 40)
 
-  def test_under_either_owner_the_merge_names_this_repo(self):
+  def test_the_merge_names_the_repo_it_runs_in(self):
     for repo, other in zip(OWNERS, reversed(OWNERS), strict=True):
       with self.subTest(repo=repo), mock.patch.object(bp_sync, "REPO", repo):
         fake = self.merge(self.GOOD)
