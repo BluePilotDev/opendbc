@@ -22,7 +22,7 @@ from opendbc.bluepilot_lateral.core import strategy
 from opendbc.bluepilot_lateral.core.limits import INIT_HOLD
 from opendbc.bluepilot_lateral.core.values_ext import FordLateralFlagsSP, FordSafetyFlagsSP
 from opendbc.bluepilot_lateral.host_types import SupportLevel
-from opendbc.bluepilot_lateral.tests.harness import FIRMWARE, ford_fw_entries, firmware_bits
+from opendbc.bluepilot_lateral.tests.harness import FIRMWARE, FIRMWARE_OFF, ford_fw_entries, firmware_bits
 from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.sunnypilot.car.interfaces import setup_interfaces
 
@@ -199,8 +199,9 @@ class TestBluePilotTron(unittest.TestCase):
     self._check_frames(drive)
 
   def test_firmware_control_off_runs_bluepilots_own_lateral(self):
-    """Its default, on the row's own module: BluePilot's own lateral, 16-byte frames, every one accepted."""
-    drive = self._drive(fw_answers(STRATEGY, DATA_FILE))
+    """Database Tuning switched off, on the row's own module: BluePilot's own lateral, 16-byte frames, every one accepted.
+    The setting is stored as off: with nothing stored the library's default decides, and that default is on."""
+    drive = self._drive(fw_answers(STRATEGY, DATA_FILE), FIRMWARE_OFF)
     bp = drive.CC.bp
     self.assertEqual(bp.match.level, SupportLevel.full)  # read and shown, not used
     self.assertFalse(bp.active)
