@@ -14,6 +14,7 @@ from opendbc.sunnypilot.car.ford.bluepilot.icbm import IcbmExt  # BluePilot (bp-
 from opendbc.sunnypilot.car.ford.bluepilot.hud_ext import HudExt  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.bluepilot.lka_ext import LkaExt  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.bluepilot import turn_request  # BluePilot (bp-full)
+from opendbc.sunnypilot.car.ford.bluepilot.wheel_alert_ext import WheelAlertExt  # BluePilot (bp-full)
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
@@ -51,6 +52,7 @@ class CarController(CarControllerBase):
     self.bp_icbm = IcbmExt()  # BluePilot (bp-full)
     self.bp_hud = HudExt(CP)  # BluePilot (bp-full)
     self.bp_lka = LkaExt(CP)  # BluePilot (bp-full): Ford's own lane keeping while openpilot isn't steering
+    self.bp_wheel_alert = WheelAlertExt(CP)  # BluePilot (bp-full): the wheel shakes for openpilot's alerts
 
     self.apply_curvature_last = 0
     self.anti_overshoot_curvature_last = 0
@@ -104,6 +106,8 @@ class CarController(CarControllerBase):
     lka_bits = self.bp.lka_bits() if bp_active else None
     if lka_bits is not None:
       lka_sends = [with_angle_mode_bits(msg, *lka_bits) for msg in lka_sends]
+    # BluePilot (bp-full): the vibration request, only on a frame openpilot sends anyway (wheel_alert_ext.py)
+    lka_sends = self.bp_wheel_alert.update(CC, CC_SP, lka_sends, self.bp_lka.holds_frame)
     can_sends.extend(lka_sends)
 
     ### lateral control ###

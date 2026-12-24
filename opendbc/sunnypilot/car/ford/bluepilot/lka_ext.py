@@ -51,6 +51,11 @@ class LkaExt:
     self.status_read = bool(CP.flags & FordFlags.CANFD) or status_on_0x417(CP.carFw)
     self.sending = False
 
+  @property
+  def holds_frame(self) -> bool:
+    """openpilot's frame is the one the module has: the panda isn't forwarding the camera's (wheel_alert_ext.py)"""
+    return self.sending or not self.status_read
+
   def sends(self, lat_active: bool, lc_state: int | None) -> bool:
     """Whether openpilot sends its own frame: while it steers, and while the module reports lane centering active
     or ramping out or its status is not known. So the module always has one sender's frame"""
