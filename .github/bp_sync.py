@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BluePilot: the nightly upstream sync (ford-op/bg-opendbc#18, ford-op/opendbc#136, BluePilotDev/bluepilot#699).
+"""BluePilot: the nightly upstream sync (ford-op/z-bg-opendbc-legacy#18, BluePilotDev/opendbc#136, BluePilotDev/bluepilot#699).
 The flow every BluePilot sync follows: https://github.com/BluePilotDev/bluepilot/blob/bp-dev/docs/contributing/syncs.md
 
 U = sunnypilot/opendbc master (fast-forwarded onto `master`), I = the `bp-opendbc` branch. The sync PR is always `master` into
@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-REPO = os.environ.get("GITHUB_REPOSITORY", "ford-op/opendbc")
+REPO = os.environ.get("GITHUB_REPOSITORY", "BluePilotDev/opendbc")
 UPSTREAM_URL = "https://github.com/sunnypilot/opendbc.git"
 MIRROR, INTEGRATION, RESOLVE = "master", "bp-opendbc", "sync/resolve-bp-opendbc"
 # BluePilotDev/bluepilot's bpx sync keeps its step 1 PRs here: its pointer branch or its hand resolve into bp-full. Events in this
