@@ -91,6 +91,18 @@ class TestRegenGates(unittest.TestCase):
     accel, gas, brake, _ = step(make(deep=False), -1.0, -1.0)
     self.assertTrue(brake)
 
+  def test_shortfall_holds_the_stock_floor_until_the_event_ends(self):
+    ext = make(deep=True)
+    for _ in range(100):
+      _, gas, brake, _ = step(ext, -0.8, -0.8, a_ego=-0.2)
+    self.assertTrue(brake and gas == INACTIVE)
+    _, _, brake, _ = step(ext, -0.3, -0.3, a_ego=-0.8)
+    self.assertTrue(brake)  # held while still braking, however well the car now decelerates
+    _, _, brake, _ = step(ext, 0.0, 0.0)
+    self.assertFalse(brake)
+    _, _, brake, _ = step(ext, -0.8, -0.8, a_ego=-0.8)
+    self.assertFalse(brake)  # the next event gets deep regen again
+
   def test_low_speed_and_stopping_are_not_regen(self):
     _, _, brake, _ = step(make(deep=True), -1.0, -1.0, v=2.0)
     self.assertTrue(brake)

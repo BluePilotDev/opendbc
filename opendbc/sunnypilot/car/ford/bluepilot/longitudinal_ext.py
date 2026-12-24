@@ -89,13 +89,13 @@ def regen_thresholds(floor, panda_floor):
 
 
 class RegenShortfallMonitor:
-  """Flags regen that clearly under-delivers (aEgo vs the modeled answer to the request, held 2 s)."""
+  """Flags regen that clearly under-delivers (aEgo vs the modeled answer to the request, held 0.5 s)."""
   DT = 0.02  # 50 Hz
   DELAY_FRAMES = 8
   K = DT / (0.3 + DT)
   MIN_DECEL = 0.25
-  SHORTFALL = 0.35  # m/s^2 less decel than expected
-  HOLD_FRAMES = 100
+  SHORTFALL = 0.25  # m/s^2 less decel than expected
+  HOLD_FRAMES = 25
 
   def __init__(self):
     self.reset(0.0)
@@ -121,6 +121,7 @@ class LongitudinalExt:
     self.accel_pred = INACTIVE_GAS  # AccPrpl_A_Pred to send: mirrors gas under regen coasting
     self.regen_brake_on = False
     self.regen_monitor = RegenShortfallMonitor()
+    self.regen_short = False  # regen fell short in this braking event: stock floor until the event ends
     self.regen_capable = CP is not None and bool(CP.flags & FORD_FLAG_BP_HEV_CLUSTER_DATA)  # hybrid/EV: ICE has no regen
     # the panda's gas floor is fixed at init: never go deeper than it
     self.deep_regen_allowed = CP_SP is not None and bool(CP_SP.safetyParam & FordSafetyFlagsBP.REGEN_BLEND)
@@ -132,8 +133,14 @@ class LongitudinalExt:
     gas_floor = REGEN_MIN_GAS if deep else MIN_GAS
     plan_floor = REGEN_PLAN_FLOOR if deep else MIN_GAS
     floor = regen_floor(plan_floor, getattr(getattr(CS, 'bp', None), 'regen_power_limit_kw', None), CS.out.vEgo, self.regen_mass_kg)
-    thresholds = regen_thresholds(floor, plan_floor)
     accel_pitch = accel + accel_due_to_pitch
+    if accel_pitch > BRAKE_STOCK.off:
+      self.regen_short = False
+    if self.regen_short:
+      floor = max(floor, MIN_GAS)
+    thresholds = regen_thresholds(floor, plan_floor)
+    if self.regen_short:  # once the brakes are in they stay in, so they don't pulse as they close the gap
+      thresholds = thresholds._replace(off=BRAKE_STOCK.off)
     if accel_pitch > thresholds.off:
       self.regen_brake_on = False
     elif accel_pitch < thresholds.on:
@@ -145,9 +152,10 @@ class LongitudinalExt:
       if decel_req < 0.0:
         gas = max(decel_req, floor)
         regen_only = gas < 0.0
-    # backup: regen clearly under-delivering -> friction brakes, only when there is a real brake request for them
-    if regen_only and self.regen_monitor.update(gas, CS.out.aEgo) and accel_pitch < -FRICTION_BACKUP_MIN_REQUEST:
-      self.regen_brake_on = True
+    # backup: regen under-delivering -> stock floor, and friction brakes now if there is a real brake request for them
+    if regen_only and self.regen_monitor.update(gas, CS.out.aEgo):
+      self.regen_short = True
+      self.regen_brake_on = accel_pitch < -FRICTION_BACKUP_MIN_REQUEST
     if not regen_only:
       self.regen_monitor.reset(CS.out.aEgo)
     if deep and regen_only:
@@ -237,7 +245,7 @@ class LongitudinalExt:
       precharge_actuate = brake_actuate
       self.accel_pred = gas
     else:
-      self.regen_brake_on = False
+      self.regen_brake_on = self.regen_short = False
 
     # no brake and gas at the same time
     if brake_actuate:
