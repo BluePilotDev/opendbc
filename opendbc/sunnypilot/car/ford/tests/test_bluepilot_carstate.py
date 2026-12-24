@@ -8,7 +8,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.ford.carstate import CarState
 from opendbc.car.ford.interface import CarInterface
 from opendbc.car.ford.values import CAR, DBC
-from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import (CarStateExt, FORD_FLAG_BP_HEV_BATTERY_DATA,
+from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import (CarStateExt, FORD_FLAG_BP_CHARGING_DATA, FORD_FLAG_BP_HEV_BATTERY_DATA,
                                                                 FORD_FLAG_BP_HEV_CLUSTER_DATA)
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -128,6 +128,20 @@ class TestCarStateExt(unittest.TestCase):
           p.update([(0, msgs)])
         CS.update(parsers)
         self.assertFalse(CS.bp.car_state_bp["hybridBattery"]["thermalDataAvailable"])
+
+  def test_a_pack_limit_that_stops_arriving_reads_as_no_regen(self):
+    CP, CS = _car_state(CAR.FORD_MUSTANG_MACH_E_MK1, (0x365, 0x07B, 0x24D))
+    self.assertTrue(CP.flags & FORD_FLAG_BP_CHARGING_DATA)
+    parsers = CS.get_can_parsers(CP, structs.CarParamsSP())
+    packer = CANPacker(DBC[CAR.FORD_MUSTANG_MACH_E_MK1][Bus.pt])
+    msg = packer.make_can_msg("Battery_Traction_5_FD1", parsers[Bus.pt].bus, {"BattTrac2_Pw_ChrgInst": 100000})
+    for p in parsers.values():
+      p.update([(1, [msg])])
+    CS.update(parsers)
+    self.assertGreater(CS.bp.regen_power_limit_kw, 0.0)
+    for _ in range(101):  # the message stops: its last value must not be used
+      CS.update(parsers)
+    self.assertEqual(CS.bp.regen_power_limit_kw, 0.0)
 
   def test_optional_messages_never_required(self):
     # a car without the hybrid, lamp or sign recognition messages keeps CAN validity, CAN and CAN FD alike
