@@ -126,7 +126,9 @@ class TestHudExt(unittest.TestCase):
     prompt = hud(visualAlert=VisualAlert.steerRequired, audibleAlert=AudibleAlert.promptRepeat)
     critical = hud(visualAlert=VisualAlert.steerRequired, audibleAlert=AudibleAlert.warningSoft)
     self.assertEqual(self._hands_on(0, chime=True, hud_control=prompt), 1)
-    self.assertEqual(self._hands_on(7, chime=True, hud_control=critical), 2)
+    first = self.step(7, chime=True, hud_control=critical)
+    self.assertEqual(first[LKAS_UI]["LaHandsOff_D_Dsply"], 2)
+    self.assertNotIn(ACC_UI, first)  # the other display message has nothing new
     self.assertNotIn(LKAS_UI, self.step(8, chime=True, hud_control=critical))
     self.assertEqual(self._hands_on(30, lat=False, chime=True, hud_control=critical), 2)
     self.assertEqual(self._hands_on(41, lat=False, chime=True, lkas_stock=stock("IPMA_Data", LaHandsOff_D_Dsply=1)), 1)

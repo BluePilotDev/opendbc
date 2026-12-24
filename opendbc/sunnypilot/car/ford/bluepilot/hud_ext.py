@@ -44,9 +44,8 @@ class HudExt:
 
     chime = published_bool(CC_SP, "send_cluster_alert_chime", HUD_PARAMS) and wanted(hud_control)[0] == CRITICAL
 
-    send_ui = (self.main_on_last != main_on) or (self.lkas_enabled_last != CC.latActive) or (self.steer_alert_last != steer_alert) or \
-              (self.chime_last != chime)
-    if (frame % CarControllerParams.LKAS_UI_STEP) == 0 or send_ui:
+    send_ui = (self.main_on_last != main_on) or (self.lkas_enabled_last != CC.latActive) or (self.steer_alert_last != steer_alert)
+    if (frame % CarControllerParams.LKAS_UI_STEP) == 0 or send_ui or self.chime_last != chime:
       can_sends.append(fordcan_ext.create_lkas_ui_msg(packer, CAN, steer_alert, hud_control, CS.lkas_status_stock_values, CC.latActive,
                                                       chime))
 
