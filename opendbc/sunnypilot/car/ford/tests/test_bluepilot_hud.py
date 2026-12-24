@@ -8,6 +8,7 @@ from opendbc.car.ford.values import FordFlags
 from opendbc.sunnypilot.car.ford.bluepilot.hud_ext import HudExt
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
+AudibleAlert = structs.CarControl.HUDControl.AudibleAlert
 DBC = "ford_lincoln_base_pt"
 CAN = NS(main=0, camera=2)
 ACC_UI, LKAS_UI = 0x18A, 0x3D8
@@ -21,7 +22,7 @@ def stock(msg, **values):
 
 def hud(**kw):
   base = dict(leftLaneDepart=False, rightLaneDepart=False, leftLaneVisible=False, rightLaneVisible=False,
-              leadVisible=False, leadDistanceBars=3, visualAlert=VisualAlert.none)
+              leadVisible=False, leadDistanceBars=3, visualAlert=VisualAlert.none, audibleAlert=AudibleAlert.none)
   return NS(**{**base, **kw})
 
 
@@ -41,12 +42,15 @@ class TestHudExt(unittest.TestCase):
     self.hud = HudExt(CP)
     self.packer = CANPacker(DBC)
 
-  def step(self, frame, lat=True, main=True, standstill=False, hands_free=False, hud_control=None, acc_stock=None, published=True):
+  def step(self, frame, lat=True, main=True, standstill=False, hands_free=False, hud_control=None, acc_stock=None, published=True,
+           chime=None, lkas_stock=None):
     hc = hud_control or hud()
     CC = NS(latActive=lat, hudControl=hc)
     CC_SP = NS(params=[NS(key="send_hands_free_cluster_msg", value=b"1" if hands_free else b"0")] if published else [])
+    if chime is not None:
+      CC_SP.params.append(NS(key="send_cluster_alert_chime", value=b"1" if chime else b"0"))
     CS = NS(out=NS(cruiseState=NS(available=main, standstill=standstill)), bp=NS(lane_change_disp_stock=None),
-            acc_tja_status_stock_values=acc_stock or stock("ACCDATA_3"), lkas_status_stock_values=stock("IPMA_Data"))
+            acc_tja_status_stock_values=acc_stock or stock("ACCDATA_3"), lkas_status_stock_values=lkas_stock or stock("IPMA_Data"))
     steer_alert = hc.visualAlert in (VisualAlert.steerRequired, VisualAlert.ldw)
     msgs = self.hud.update(CC, CC_SP, CS, main, steer_alert, hc.visualAlert == VisualAlert.fcw, self.packer, CAN, frame)
     return {m[0]: decode(m) for m in msgs}
@@ -94,6 +98,49 @@ class TestHudExt(unittest.TestCase):
                       acc_stock=stock("ACCDATA_3", TjaWarn_D_Rq=3, TjaMsgTxt_D_Dsply=1))
     self.assertEqual((acc["FcwVisblWarn_B_Rq"], acc["FcwAudioWarn_B_Rq"]), (1, 1))
     self.assertEqual((acc["TjaWarn_D_Rq"], acc["TjaMsgTxt_D_Dsply"]), (0, 0))
+
+  def _hands_on(self, frame=0, **kw):
+    return self.step(frame, **kw)[LKAS_UI]["LaHandsOff_D_Dsply"]
+
+  def test_critical_alert_chimes_only_with_the_setting(self):
+    for sound in (AudibleAlert.warningSoft, AudibleAlert.warningImmediate):
+      critical = hud(visualAlert=VisualAlert.steerRequired, audibleAlert=sound)
+      for chime, level in ((True, 2), (False, 1), (None, 1)):
+        with self.subTest(sound=sound, chime=chime):
+          self.make()
+          self.assertEqual(self._hands_on(chime=chime, hud_control=critical), level)
+
+  def test_other_alerts_never_chime(self):
+    self.make()
+    take_control = hud(visualAlert=VisualAlert.steerRequired, audibleAlert=AudibleAlert.promptRepeat)
+    self.assertEqual(self._hands_on(chime=True, hud_control=take_control), 1)
+    self.make()
+    self.assertEqual(self._hands_on(chime=True, hud_control=hud(visualAlert=VisualAlert.fcw, audibleAlert=AudibleAlert.warningSoft)), 0)
+    self.make()
+    self.assertEqual(self._hands_on(chime=True), 0)
+
+  def test_chime_starts_and_stops_with_the_alert(self):
+    """At once, not at the next 1 Hz frame, also when only the sound changes; it goes on once openpilot stops steering, and
+    then the camera's own level is back."""
+    self.make()
+    prompt = hud(visualAlert=VisualAlert.steerRequired, audibleAlert=AudibleAlert.promptRepeat)
+    critical = hud(visualAlert=VisualAlert.steerRequired, audibleAlert=AudibleAlert.warningSoft)
+    self.assertEqual(self._hands_on(0, chime=True, hud_control=prompt), 1)
+    first = self.step(7, chime=True, hud_control=critical)
+    self.assertEqual(first[LKAS_UI]["LaHandsOff_D_Dsply"], 2)
+    self.assertNotIn(ACC_UI, first)  # the other display message has nothing new
+    self.assertNotIn(LKAS_UI, self.step(8, chime=True, hud_control=critical))
+    self.assertEqual(self._hands_on(30, lat=False, chime=True, hud_control=critical), 2)
+    self.assertEqual(self._hands_on(41, lat=False, chime=True, lkas_stock=stock("IPMA_Data", LaHandsOff_D_Dsply=1)), 1)
+
+  def test_chime_changes_nothing_else_in_the_message(self):
+    critical = hud(visualAlert=VisualAlert.steerRequired, audibleAlert=AudibleAlert.warningSoft)
+    for lat in (True, False):
+      sent = []
+      for chime in (False, True):
+        self.make()
+        sent.append(dict(self.step(0, lat=lat, chime=chime, hud_control=critical)[LKAS_UI], LaHandsOff_D_Dsply=None))
+      self.assertEqual(*sent)
 
   def test_lkas_ui_rate(self):
     self.make()
