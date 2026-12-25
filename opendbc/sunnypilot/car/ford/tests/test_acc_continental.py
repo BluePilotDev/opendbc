@@ -168,7 +168,7 @@ class TestContinentalAcc(unittest.TestCase):
       if decel:
         latched_at = i
         break
-    self.assertIsNotNone(latched_at)
+    assert latched_at is not None
     self.assertLessEqual(latched_at, 10)
 
   def test_uphill_min_gas_clamp_onset(self):
@@ -192,8 +192,9 @@ class TestContinentalAcc(unittest.TestCase):
         latched_precharge = precharge
         self.assertEqual(gas, CarControllerParams.INACTIVE_GAS)
         break
-    self.assertIsNotNone(latched_at)
-    self.assertIsNotNone(crossed_60_at)
+    assert latched_at is not None
+    assert crossed_60_at is not None
+    assert latched_req is not None
     self.assertLessEqual(latched_at - crossed_60_at, 8)
     self.assertGreater(latched_req, -0.80)
     self.assertFalse(latched_precharge)
@@ -201,7 +202,7 @@ class TestContinentalAcc(unittest.TestCase):
     # Exact float boundary: accel = -0.60, a_meas = -0.50 (-0.50 - (-0.60) = 0.09999999999999998) latches in ~0.15 s
     cmd_edge = _ready(rolling=True)
     edge_latched = next((i for i in range(15) if cmd_edge.update(True, -0.60, 22., False, False, _feedback(accel=-0.50))[2]), None)
-    self.assertIsNotNone(edge_latched)
+    assert edge_latched is not None
     self.assertLessEqual(edge_latched, 8)
 
     # Uphill gentle / gravity-covered decel and sub-margin dips must NOT latch D=1

@@ -124,8 +124,10 @@ class TestFleetParams(unittest.TestCase):
     unset_f32 = float(np.float32(255.0 * CV.KPH_TO_MS))
     for bad in (None, 0.0, -5.0, math.nan, math.inf, -math.inf, 255.0 * CV.KPH_TO_MS, unset_f32):
       self.assertIsNone(normalize_hud_set_speed_kph(bad))
-    self.assertAlmostEqual(normalize_hud_set_speed_kph(75.5 * CV.KPH_TO_MS), 75.5, places=3)
-    self.assertAlmostEqual(normalize_hud_set_speed_kph(254.0 * CV.KPH_TO_MS), 254.0, places=3)
+    for target in (75.5, 254.0):
+      normalized = normalize_hud_set_speed_kph(target * CV.KPH_TO_MS)
+      assert normalized is not None
+      self.assertAlmostEqual(normalized, target, places=3)
 
   def test_target_ignores_unset_255_and_protects_pcm_override(self):
     unset_ms = float(np.float32(255.0 * CV.KPH_TO_MS))
