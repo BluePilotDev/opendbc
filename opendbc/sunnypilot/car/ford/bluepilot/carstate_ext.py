@@ -29,6 +29,17 @@ FORD_FLAG_BP_HEV_CLUSTER_DATA = 8   # Cluster_HEV_Data2 present
 FORD_FLAG_BP_HEV_BATTERY_DATA = 16  # Battery_Traction_1/3/4_FD1 present
 FORD_FLAG_BP_CHARGING_DATA = 128  # BEV with Battery_Traction_5_FD1 (pack charge-power limit). Not 32: FordFlags.TRON
 
+# Traffic_RecognitnData.TsrVl1StatMsgTxt_D_Rq: the camera marks a newly read limit "LimitChanged" (1) for its first
+# 5.0 s and "LimitReiable" (2, the DBC's spelling) after that. A value it replaces within those seconds is one it
+# did not stand behind (a 5 mph sign read at 47 mph, gone 2.5 s later).
+TSR_LIMIT_CHANGED = 1
+TSR_LIMIT_RELIABLE = 2
+TSR_NO_LIMIT = (0, 255)  # TsrVLim1MsgTxt_D_Rq: the camera says there is no limit
+# a value marked changed in every frame for this long is used anyway: no camera is known to do it, and it bounds the
+# delay. A frame with another value or another status, or a gap in the frames, starts the count again.
+TSR_LIMIT_CHANGED_MAX_NS = int(6e9)
+# the message comes about once a second; frames further apart than this are not one unbroken run
+TSR_FRAME_GAP_NS = int(2.5e9)
 THERMAL_PACK_MAX_C = 100.0  # BattTrac_Te_Actl above this is the sensor's Unknown/Fault code, not a temperature
 
 # the dash speed (vEgoCluster) reads 0 below this and moves only by more than the gap (applied by the base interface)
@@ -124,6 +135,10 @@ class CarStateExt:
     self.park_aid_seen: dict[str, tuple[int, int]] = {}  # frame timestamp and age in updates per message
     self.lane_change_disp_stock: dict | None = None  # the camera's last 0x4D6 frame, once one has arrived
     self.regen_power_limit_kw = None  # what the pack will take now; None without FORD_FLAG_BP_CHARGING_DATA
+    self.speed_limit = 0.  # the last limit the camera stood behind, m/s
+    self.speed_limit_marked = False  # the camera has marked a value changed or reliable, so it says which it stands behind
+    # the value in an unbroken run of frames that mark it changed: [m/s, the run's first frame, its last frame] (ns)
+    self.speed_limit_pending: list | None = None
     # The host sets this once its cereal has CarStateBP.illumination. Until then the field stays out of car_state_bp:
     # a host without it fails to publish carStateBP on a key it doesn't know (this repo's pin can move ahead of the host).
     self.publish_illumination = False
@@ -136,7 +151,7 @@ class CarStateExt:
       # Use the ABS speed already read by CarState. Registering the engine-speed message with the wrong
       # counter layout on some CAN FD Fords can invalidate the powertrain parser.
       ret.vEgoCluster = ret.vEgoRaw * cluster["DISPLAY_SPEED_SCALING"] / 100 + cluster["DISPLAY_SPEED_OFFSET"] * CV.KPH_TO_MS
-    ret_sp.speedLimit = self.traffic_sign_speed_limit(cp_cam)
+    ret_sp.speedLimit = self.settled_speed_limit(cp_cam)
     self.update_buttons(ret, cp)
     self.car_state_bp = self.hybrid_and_brake_lights(cp, cp_cam)
     self.car_state_bp["parkAid"] = self.park_aid(cp_cam)
@@ -209,13 +224,56 @@ class CarStateExt:
     return self.canfd_shifter_values.get(cp.vl["Gear_Shift_by_Wire_FD1"]["TrnRng_D_RqGsm"])
 
   @staticmethod
-  def traffic_sign_speed_limit(cp_cam) -> float:
-    """The posted limit in m/s from the camera's traffic sign recognition, 0 if none. The unit is in
-    the message; 0 and 255 mean no limit (also what a car without the feature reads)."""
-    v_limit = cp_cam.vl["Traffic_RecognitnData"]["TsrVLim1MsgTxt_D_Rq"]
-    v_limit_unit = cp_cam.vl["Traffic_RecognitnData"]["TsrVlUnitMsgTxt_D_Rq"]
+  def sign_speed_limit(v_limit: float, v_limit_unit: float) -> float:
+    """One sign frame's limit in m/s, 0 if none. The unit is in the message; 0 and 255 mean no limit (also what a
+    car without the feature reads)."""
     speed_factor = CV.MPH_TO_MS if v_limit_unit == 2 else CV.KPH_TO_MS if v_limit_unit == 1 else 0
-    return v_limit * speed_factor if v_limit not in (0, 255) else 0
+    return v_limit * speed_factor if v_limit not in TSR_NO_LIMIT else 0
+
+  @staticmethod
+  def traffic_sign_speed_limit(cp_cam) -> float:
+    """The posted limit in m/s from the camera's newest traffic sign recognition frame, 0 if none."""
+    sign = cp_cam.vl["Traffic_RecognitnData"]
+    return CarStateExt.sign_speed_limit(sign["TsrVLim1MsgTxt_D_Rq"], sign["TsrVlUnitMsgTxt_D_Rq"])
+
+  def settled_speed_limit(self, cp_cam) -> float:
+    """The posted limit in m/s, 0 if none, changing only to a value the camera stands behind.
+
+    A value becomes the limit when the camera marks it reliable. While the camera marks it changed, the limit from
+    before it is kept. No limit (0 and 255) applies at once whatever the status. A value with no unit cannot be read:
+    it is no limit once it would be the limit, and until then it is held back like any other. A camera that has never
+    marked a value changed or reliable is read as before: every value at once.
+
+    Every sign frame of this update is read, in order: card can hand over more than one."""
+    sign = cp_cam.vl_all["Traffic_RecognitnData"]
+    frames = list(zip(sign["TsrVLim1MsgTxt_D_Rq"], sign["TsrVlUnitMsgTxt_D_Rq"], sign["TsrVl1StatMsgTxt_D_Rq"], strict=True))
+    if frames:
+      # one receive time per frame, the newest last. The parser keeps a limited number: older frames have none.
+      times = list(cp_cam.message_states[cp_cam.dbc.name_to_msg["Traffic_RecognitnData"].address].timestamps)[-len(frames):]
+      times = [None] * (len(frames) - len(times)) + times
+      for (v_limit, v_limit_unit, status), now in zip(frames, times, strict=True):
+        self.settle_sign_frame(self.sign_speed_limit(v_limit, v_limit_unit), v_limit in TSR_NO_LIMIT, status, now)
+    return self.speed_limit
+
+  def settle_sign_frame(self, limit: float, no_limit: bool, status: float, now: int | None) -> None:
+    """One sign frame: its limit in m/s (0 if it has none or cannot be read), whether the camera says there is no
+    limit, the camera's status for the value, and when the frame came (ns; None if that is not known)."""
+    pending, self.speed_limit_pending = self.speed_limit_pending, None
+    if status in (TSR_LIMIT_CHANGED, TSR_LIMIT_RELIABLE):
+      self.speed_limit_marked = True
+    if no_limit or status == TSR_LIMIT_RELIABLE or not self.speed_limit_marked:
+      self.speed_limit = limit
+    elif status == TSR_LIMIT_CHANGED and limit != self.speed_limit and now is not None:
+      if pending is None or pending[0] != limit or now - pending[2] > TSR_FRAME_GAP_NS:
+        pending = [limit, now, now]
+      pending[2] = now
+      if now - pending[1] > TSR_LIMIT_CHANGED_MAX_NS:
+        self.speed_limit = limit
+      else:
+        self.speed_limit_pending = pending
+    # else the value does not become the limit and the limit from before it stays: the camera marks it outdated, or
+    # gives it no status after it has marked others, or marks it changed in a frame whose time is not known (a run of
+    # changed frames is then counted from the next frame that has one)
 
   def hybrid_and_brake_lights(self, cp, cp_cam) -> dict:
     """The fields of cereal's CarStateBP."""

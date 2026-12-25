@@ -1,8 +1,9 @@
 """BluePilot (bp-full): Ford car state extras (sunnypilot/car/ford/bluepilot/carstate_ext.py)."""
+import random
 import unittest
 from types import SimpleNamespace as NS
 
-from opendbc.can import CANPacker
+from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.ford.carstate import CarState
@@ -168,6 +169,271 @@ class TestCarStateExt(unittest.TestCase):
     pt, _ = CS.get_can_parsers(CP, structs.CarParamsSP()).values()
     registered = {s.name for s in pt.message_states.values()}
     self.assertFalse(registered & {"Gear_Shift_by_Wire_FD1", "PowertrainData_10"})
+
+
+class SignCamera:
+  """Test helper: sign frames through the real packer and parser into the car state's settled limit."""
+  def __init__(self):
+    car = CAR.FORD_EXPEDITION_MK4
+    self.ext = CarStateExt(structs.CarParams())
+    self.packer = CANPacker(DBC[car][Bus.pt])
+    self.cp_cam = CANParser(DBC[car][Bus.pt], [("Traffic_RecognitnData", float('nan'))], 2)
+    self.t = 0
+
+  MPH = 2
+
+  def update(self, frames, gap_s=1.0) -> int:
+    """These (value, status) or (value, status, unit) frames, this far apart, all in ONE update of the parser and
+    the car state. The unit is mph unless given. Returns the limit in mph after it."""
+    packets = []
+    for value, status, *unit in frames:
+      self.t += int(gap_s * 1e9)
+      packets.append((self.t, [self.packer.make_can_msg("Traffic_RecognitnData", 2, {
+        "TsrVLim1MsgTxt_D_Rq": value, "TsrVlUnitMsgTxt_D_Rq": unit[0] if unit else self.MPH, "TsrVl1StatMsgTxt_D_Rq": status})]))
+    self.cp_cam.update(packets)
+    return round(self.ext.settled_speed_limit(self.cp_cam) * CV.MS_TO_MPH)
+
+
+class TestSettledSpeedLimit(unittest.TestCase):
+  """The camera marks a newly read limit "changed" for 5.0 s before it marks it reliable. A value it replaces within
+  those seconds must not become the limit: a 5 mph sign read at 47 mph, replaced 2.5 s later, had the truck slowing."""
+  NO_STATUS, CHANGED, RELIABLE, OUTDATED = 0, 1, 2, 3
+  NO_LIMIT = 255
+  NO_UNITS = (0, 3)                                # TsrVlUnitMsgTxt_D_Rq: Null and NoDataExists
+
+  def setUp(self):
+    self.camera = SignCamera()
+    self.ext, self.cp_cam = self.camera.ext, self.camera.cp_cam
+
+  def _camera(self, mph, status, frames=1, gap_s=1.0):
+    """The camera sends this value and status in this many frames, one a second as it does, each in its own update.
+    Returns the limit in mph read after each frame."""
+    return [self.camera.update([(mph, status)], gap_s) for _ in range(frames)]
+
+  def test_no_frame_yet_is_no_limit(self):
+    self.assertEqual(self.ext.settled_speed_limit(self.cp_cam), 0)
+
+  def test_a_new_limit_waits_until_the_camera_marks_it_reliable(self):
+    self.assertEqual(set(self._camera(45, self.RELIABLE, 10)), {45})
+    self.assertEqual(set(self._camera(25, self.CHANGED, 5)), {45})
+    self.assertEqual(set(self._camera(25, self.RELIABLE, 10)), {25})
+
+  def test_a_value_replaced_before_it_is_reliable_is_never_the_limit(self):
+    self._camera(45, self.RELIABLE, 10)
+    seen = self._camera(5, self.CHANGED, 2) + self._camera(5, self.CHANGED, gap_s=0.5) + self._camera(45, self.CHANGED, 5)
+    self.assertEqual(set(seen + self._camera(45, self.RELIABLE, 10)), {45})
+
+  def test_a_value_the_camera_marks_outdated_before_reliable_is_never_the_limit(self):
+    self._camera(45, self.RELIABLE, 10)
+    seen = self._camera(5, self.CHANGED, 2) + self._camera(5, self.OUTDATED, 10)
+    self.assertEqual(set(seen), {45})
+    self.assertEqual(set(self._camera(self.NO_LIMIT, self.OUTDATED, 2)), {0})
+
+  def test_a_value_marked_changed_and_outdated_in_turn_is_never_the_limit(self):
+    for other in (self.OUTDATED, self.NO_STATUS):
+      with self.subTest(other=other):
+        self._camera(45, self.RELIABLE, 10)
+        seen = []
+        for _ in range(30):                        # a minute: no two changed frames in a row
+          seen += self._camera(5, self.CHANGED) + self._camera(5, other)
+        self.assertEqual(set(seen), {45})
+
+  def test_a_value_held_back_then_replaced_does_not_come_back_as_the_limit_without_a_mark(self):
+    for other in (self.OUTDATED, self.NO_STATUS):
+      with self.subTest(other=other):
+        self._camera(45, self.RELIABLE, 3)
+        seen = self._camera(5, self.CHANGED) + self._camera(30, self.CHANGED) + self._camera(5, other, 3)
+        self.assertEqual(set(seen), {45})
+
+  def test_a_value_first_seen_outdated_is_not_a_new_limit_once_the_camera_marks_its_values(self):
+    for other in (self.OUTDATED, self.NO_STATUS):
+      with self.subTest(other=other):
+        self._camera(45, self.RELIABLE, 3)
+        self.assertEqual(set(self._camera(30, other, 5)), {45})
+        self.assertEqual(self._camera(30, self.RELIABLE), [30])
+
+  def test_the_wait_of_a_value_starts_again_after_a_frame_that_marks_it_outdated(self):
+    self._camera(45, self.RELIABLE, 10)
+    self._camera(30, self.CHANGED, 6)
+    self.assertEqual(self._camera(30, self.OUTDATED), [45])
+    self.assertEqual(set(self._camera(30, self.CHANGED, 7)), {45})   # its first frame and 6 s more, counted anew
+    self.assertEqual(self._camera(30, self.CHANGED), [30])
+
+  def test_a_value_marked_outdated_then_reliable_is_used(self):
+    self._camera(45, self.RELIABLE, 10)
+    self._camera(30, self.CHANGED, 2)
+    self.assertEqual(self._camera(30, self.OUTDATED), [45])
+    self.assertEqual(self._camera(30, self.RELIABLE), [30])
+
+  def test_the_first_limit_after_none(self):
+    self.assertEqual(set(self._camera(self.NO_LIMIT, self.OUTDATED, 10)), {0})
+    self.assertEqual(set(self._camera(40, self.CHANGED, 5)), {0})
+    self.assertEqual(set(self._camera(40, self.RELIABLE, 2)), {40})
+
+  def test_a_limit_that_ends_is_dropped_at_once_whatever_the_status(self):
+    for status in (self.NO_STATUS, self.CHANGED, self.RELIABLE, self.OUTDATED):
+      for no_limit in (0, self.NO_LIMIT):
+        with self.subTest(status=status, no_limit=no_limit):
+          self._camera(40, self.RELIABLE, 3)
+          self.assertEqual(self._camera(no_limit, status), [0])
+
+  def test_no_limit_also_ends_the_wait_of_a_value_not_yet_reliable(self):
+    self._camera(45, self.RELIABLE, 3)
+    self._camera(30, self.CHANGED, 4)
+    self.assertEqual(self._camera(self.NO_LIMIT, self.OUTDATED), [0])
+    # 30 comes back: its wait starts again
+    self.assertEqual(set(self._camera(30, self.CHANGED, 6)), {0})
+
+  def test_a_new_value_already_marked_reliable_is_used_at_once(self):
+    self._camera(40, self.RELIABLE, 10)
+    self.assertEqual(self._camera(55, self.RELIABLE), [55])
+
+  def test_an_outdated_limit_that_was_reliable_stays(self):
+    self._camera(40, self.RELIABLE, 10)
+    self.assertEqual(set(self._camera(40, self.OUTDATED, 3)), {40})
+
+  def test_a_value_marked_changed_for_too_long_is_used(self):
+    self._camera(45, self.RELIABLE, 10)
+    self.assertEqual(set(self._camera(30, self.CHANGED, 7)), {45})   # its first frame and 6 s more
+    self.assertEqual(self._camera(30, self.CHANGED), [30])
+
+  def test_each_replacement_starts_its_own_wait(self):
+    self._camera(45, self.RELIABLE, 10)
+    self.assertEqual(set(self._camera(20, self.CHANGED, 4)), {45})
+    self.assertEqual(set(self._camera(30, self.CHANGED, 7)), {45})   # 11 s marked changed in all, 6 s of them as 30
+    self.assertEqual(self._camera(30, self.CHANGED), [30])
+
+  def test_a_gap_in_the_cameras_frames_does_not_count_as_waiting(self):
+    self._camera(45, self.RELIABLE, 10)
+    self.assertEqual(self._camera(5, self.CHANGED), [45])
+    self.assertEqual(self._camera(5, self.CHANGED, gap_s=7), [45])   # nothing from the camera for 7 s
+    self.assertEqual(set(self._camera(5, self.CHANGED, 6)), {45})
+    self.assertEqual(self._camera(45, self.RELIABLE), [45])
+
+  def test_a_camera_that_marks_nothing_is_read_as_before(self):
+    # no status at all, or only outdated: every value at once
+    for status in (self.NO_STATUS, self.OUTDATED):
+      with self.subTest(status=status):
+        camera = SignCamera()
+        self.assertEqual(camera.update([(55, status)]), 55)
+        self.assertEqual(camera.update([(35, status)]), 35)
+        self.assertEqual(camera.update([(self.NO_LIMIT, status)]), 0)
+        self.assertEqual(camera.update([(35, self.NO_STATUS)]), 35)
+
+  def test_frames_that_arrive_in_one_update_are_each_read(self):
+    # a value marked changed and then outdated, both handed over at once
+    self._camera(45, self.RELIABLE, 3)
+    self.assertEqual(self.camera.update([(5, self.CHANGED), (5, self.OUTDATED)]), 45)
+    # a no-limit frame is not hidden by the frame after it
+    self._camera(5, self.CHANGED, 6)
+    self.assertEqual(self.camera.update([(self.NO_LIMIT, self.OUTDATED), (5, self.CHANGED)]), 0)
+    # a reliable frame is not hidden either
+    self.assertEqual(self.camera.update([(30, self.RELIABLE), (30, self.OUTDATED)]), 30)
+
+  def _frame_times_kept(self) -> int:
+    kept = self.cp_cam.message_states[self.cp_cam.dbc.name_to_msg["Traffic_RecognitnData"].address].timestamps.maxlen
+    assert kept is not None
+    return kept
+
+  def test_more_frames_in_one_update_than_the_parser_keeps_times_for(self):
+    kept = self._frame_times_kept()
+    # the first frame is the one that marks a value: it is read although its time is gone
+    self.assertEqual(self.camera.update([(45, self.RELIABLE)] + [(5, self.OUTDATED)] * kept, gap_s=0.05), 45)
+    self.assertEqual(self._camera(10, self.NO_STATUS), [45])
+    # and so is a first frame that says there is no limit
+    self.assertEqual(self.camera.update([(self.NO_LIMIT, self.OUTDATED)] + [(5, self.OUTDATED)] * kept, gap_s=0.05), 0)
+
+  def test_a_frame_whose_time_the_parser_no_longer_has_does_not_count_toward_the_wait(self):
+    kept = self._frame_times_kept()
+    self._camera(45, self.RELIABLE)
+    self._camera(5, self.CHANGED, 6)               # 5 s marked changed
+    self.camera.t -= int(0.5e9)                    # the next frame comes 0.5 s later: 5.5 s, not yet 6
+    self.assertEqual(self.camera.update([(5, self.CHANGED)] + [(45, self.OUTDATED)] * kept), 45)
+    self.assertEqual(self._camera(45, self.OUTDATED), [45])
+
+  def test_a_value_with_no_unit_is_held_back_like_any_other(self):
+    for unit in self.NO_UNITS:
+      for status in (self.OUTDATED, self.NO_STATUS, self.CHANGED):
+        with self.subTest(unit=unit, status=status):
+          self._camera(45, self.RELIABLE, 3)
+          self.assertEqual({self.camera.update([(30, status, unit)]) for _ in range(5)}, {45})
+
+  def test_a_value_with_no_unit_is_no_limit_once_the_camera_stands_behind_it(self):
+    for unit in self.NO_UNITS:
+      with self.subTest(unit=unit):
+        self._camera(45, self.RELIABLE, 3)
+        self.assertEqual(self.camera.update([(30, self.RELIABLE, unit)]), 0)
+        self._camera(45, self.RELIABLE, 3)
+        self.assertEqual({self.camera.update([(30, self.CHANGED, unit)]) for _ in range(7)}, {45})
+        self.assertEqual(self.camera.update([(30, self.CHANGED, unit)]), 0)   # marked changed for more than 6 s
+
+  def test_a_value_with_no_unit_from_a_camera_that_marks_nothing_is_no_limit_as_before(self):
+    for unit in self.NO_UNITS:
+      with self.subTest(unit=unit):
+        camera = SignCamera()
+        self.assertEqual(camera.update([(45, self.NO_STATUS)]), 45)
+        self.assertEqual(camera.update([(30, self.NO_STATUS, unit)]), 0)
+
+  def test_an_update_without_a_sign_frame_changes_nothing(self):
+    self._camera(45, self.RELIABLE, 3)
+    self._camera(30, self.CHANGED, 3)
+    for _ in range(1000):                          # card runs 100 times for each sign frame
+      self.assertEqual(self.camera.update([]), 45)
+    self.assertEqual(set(self._camera(30, self.CHANGED, 4)), {45})   # 7 frames marked changed: 6 s, not more
+    self.assertEqual(self._camera(30, self.CHANGED), [30])
+
+
+class TestSettledSpeedLimitAnySequence(unittest.TestCase):
+  """Every order of values, units and statuses, not only the ones thought of: once the camera has marked a value, a
+  value becomes the limit only in a frame that marks it reliable, or that marks it changed for the 8th second in a
+  row. A value with no unit counts as 0, no limit."""
+  CHANGED, RELIABLE = 1, 2
+  NO_LIMIT = 255
+  VALUES = (5, 30, 45, NO_LIMIT, 0)
+  UNITS = (SignCamera.MPH,) * 5 + (0, 3)
+  FALLBACK_FRAMES = 8                              # frames one second apart: the 8th is more than 6 s after the first
+
+  def _sequence(self, rng, n=300):
+    frames = [(45, self.RELIABLE, SignCamera.MPH)]
+    while len(frames) < n:
+      frame = (rng.choice(self.VALUES), rng.choice((0, 1, 1, 1, 2, 3, 3)), rng.choice(self.UNITS))
+      frames += [frame] * rng.choice((1, 1, 2, 3, 9))
+    return frames[:n]
+
+  def _mph(self, frame):
+    value, _, unit = frame
+    return value if unit == SignCamera.MPH and value != self.NO_LIMIT else 0
+
+  def test_a_value_becomes_the_limit_only_when_the_camera_stands_behind_it(self):
+    rng = random.Random(359)
+    for case in range(60):
+      camera, frames = SignCamera(), self._sequence(rng)
+      before = 0
+      for i, frame in enumerate(frames):
+        value, status, _ = frame
+        limit = camera.update([frame])
+        where = f"case {case} frame {i}: {frames[max(0, i - 9):i + 1]} gave {limit} after {before}"
+        if value in (0, self.NO_LIMIT):
+          self.assertEqual(limit, 0, where)
+        elif status == self.RELIABLE:
+          self.assertEqual(limit, self._mph(frame), where)
+        elif limit != before:
+          run = frames[max(0, i - self.FALLBACK_FRAMES + 1):i + 1]
+          self.assertEqual([(self._mph(f), f[1]) for f in run], [(limit, self.CHANGED)] * self.FALLBACK_FRAMES, where)
+        before = limit
+
+  def test_how_the_frames_are_grouped_into_updates_does_not_change_the_limit(self):
+    rng = random.Random(72)
+    for case in range(60):
+      frames = self._sequence(rng)
+      one_by_one, grouped = SignCamera(), SignCamera()
+      i = 0
+      while i < len(frames):
+        group = frames[i:i + rng.choice((1, 1, 2, 3, 5))]
+        for frame in group:
+          expected = one_by_one.update([frame])
+        self.assertEqual(grouped.update(group), expected, f"case {case} frames {i} to {i + len(group) - 1}: {group}")
+        i += len(group)
 
 
 class PackedFrameHarness:
