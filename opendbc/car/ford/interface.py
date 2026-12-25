@@ -11,6 +11,7 @@ from opendbc.car.ford.radar_interface import RadarInterface
 from opendbc.car.ford.values import CarControllerParams, DBC, Ecu, FordFlags, RADAR, FordSafetyFlags
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.sunnypilot.car.ford.bluepilot.interfaces_ext import apply_ford_ext_params, apply_ford_ext_params_sp
+from opendbc.sunnypilot.car.ford.bluepilot.radar_canfd import record_radar_on_bus  # BluePilot
 
 TransmissionType = structs.CarParams.TransmissionType
 
@@ -152,4 +153,5 @@ class CarInterface(CarInterfaceBase):
   def _get_params_sp(stock_cp: structs.CarParams, ret: structs.CarParamsSP, candidate, fingerprint: dict[int, dict[int, int]],
                      car_fw: list[structs.CarParams.CarFw], alpha_long: bool, is_release_sp: bool, docs: bool) -> structs.CarParamsSP:
     apply_ford_ext_params_sp(ret, stock_cp)  # BluePilot (bp-full): every Ford but the 16-byte (TRON) platforms ICBM-available
+    record_radar_on_bus(ret, fingerprint)  # BluePilot: the CAN FD radar on bus 1, for its setting at setup_interfaces
     return ret

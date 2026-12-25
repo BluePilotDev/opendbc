@@ -29,6 +29,7 @@ Button = namedtuple('Button', ['event_type', 'can_addr', 'can_msg', 'values'])
 # CarParams.flags bits, BluePilot's own (FordFlags has CANFD = 1, HAS_BSM = 2; 4 is kept for the Edge)
 FORD_FLAG_BP_HEV_CLUSTER_DATA = 8   # Cluster_HEV_Data2 present
 FORD_FLAG_BP_HEV_BATTERY_DATA = 16  # Battery_Traction_1/3/4_FD1 present
+FORD_FLAG_BP_CHARGING_DATA = 128  # BEV with Battery_Traction_5_FD1 (pack charge-power limit). Not 32: FordFlags.TRON
 
 THERMAL_PACK_MAX_C = 100.0  # BattTrac_Te_Actl above this is the sensor's Unknown/Fault code, not a temperature
 
@@ -85,6 +86,8 @@ def can_messages(CP) -> tuple[list, list]:
   pt = [("BCM_Lamp_Stat_FD1", float('nan'))]
   if CP.flags & FORD_FLAG_BP_HEV_CLUSTER_DATA:
     pt.append(("Cluster_HEV_Data2", float('nan')))
+  if CP.flags & FORD_FLAG_BP_CHARGING_DATA:
+    pt.append(("Battery_Traction_5_FD1", float('nan')))
   if CP.flags & FORD_FLAG_BP_HEV_BATTERY_DATA:
     pt += [(m, float('nan')) for m in ("Battery_Traction_1_FD1", "Battery_Traction_3_FD1", "Battery_Traction_4_FD1", "MtrTracData_1_FD1")]
   # the posted limit: optional on every Ford (BP7 required it on CAN FD, so a CAN FD Ford without sign recognition lost CAN validity)
@@ -123,6 +126,7 @@ class CarStateExt:
     self.park_aid_seen: dict[str, tuple[int, int]] = {}  # frame timestamp and age in updates per message
     self.lane_change_disp_stock: dict | None = None  # the camera's last 0x4D6 frame, once one has arrived
     self.trailer_light = TrailerLightFrames(CP, CanBus(CP).main)  # the car's own 0x443 and 0x227 (trailer_light.py)
+    self.regen_power_limit_kw = None  # what the pack will take now; None without FORD_FLAG_BP_CHARGING_DATA
     # The host sets this once its cereal has CarStateBP.illumination. Until then the field stays out of car_state_bp:
     # a host without it fails to publish carStateBP on a key it doesn't know (this repo's pin can move ahead of the host).
     self.publish_illumination = False
@@ -143,6 +147,8 @@ class CarStateExt:
     self.update_buttons(ret, cp)
     self.car_state_bp = self.hybrid_and_brake_lights(cp, cp_cam)
     self.car_state_bp["parkAid"] = self.park_aid(cp_cam)
+    if self.CP.flags & FORD_FLAG_BP_CHARGING_DATA:
+      self.regen_power_limit_kw = cp.vl["Battery_Traction_5_FD1"]["BattTrac2_Pw_ChrgInst"] / 1000.0
     if self.publish_illumination:
       self.car_state_bp["illumination"] = self.illumination(cp)
     if self.blind_spot_guard:
