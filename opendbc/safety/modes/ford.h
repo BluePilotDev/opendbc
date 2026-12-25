@@ -143,6 +143,10 @@ static void ford_lka_hold(bool lat_active) {
   }
 }
 
+// BluePilot: regen coasting (SP param bit 14), set in ford_init: propulsion requests may go down to -1.6 m/s^2
+static bool ford_bp_regen_blend = false;
+// End BluePilot
+
 static bool ford_fwd_hook(int bus_num, int addr) {
   bool block_msg = false;
   if ((bus_num == 2) && (addr == 0x3CA)) {  // the camera's Lane_Assist_Data1
@@ -269,6 +273,18 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     .inactive_gas = 0,       // -5.0 m/s^2
   };
 
+  // BluePilot: regen coasting lowers only the gas floor
+  const LongitudinalLimits FORD_LONG_LIMITS_REGEN = {
+    .max_accel = 5641,
+    .min_accel = 4231,
+    .inactive_accel = 5128,
+    .max_gas = 700,
+    .min_gas = 340,          // -1.6 m/s^2
+    .inactive_gas = 0,
+  };
+  const LongitudinalLimits *ford_long_limits = ford_bp_regen_blend ? &FORD_LONG_LIMITS_REGEN : &FORD_LONG_LIMITS;
+  // End BluePilot
+
   bool tx = true;
 
   // the 16-byte Fords (TRON: the 2024-26 F-150, the 2025-26 Explorer and Aviator): the 16-byte lane messages carry the DBC
@@ -293,9 +309,9 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     // Signal: AccBrkPrchg_B_Rq & AccBrkDecel_B_Rq
     bool brake_actuation = GET_BIT(msg, 54U) || GET_BIT(msg, 55U);
 
-    const bool accel_violation = longitudinal_accel_checks((int)accel, FORD_LONG_LIMITS);
-    const bool gas_violation = longitudinal_gas_checks((int)gas, FORD_LONG_LIMITS);
-    const bool gas_pred_violation = longitudinal_gas_checks((int)gas_pred, FORD_LONG_LIMITS);
+    const bool accel_violation = longitudinal_accel_checks((int)accel, *ford_long_limits);
+    const bool gas_violation = longitudinal_gas_checks((int)gas, *ford_long_limits);
+    const bool gas_pred_violation = longitudinal_gas_checks((int)gas_pred, *ford_long_limits);
     const bool brake_violation = !get_longitudinal_allowed() && brake_actuation;
 
     // Safety check for stock AEB: do not prevent stock AEB actuation
@@ -613,6 +629,11 @@ static safety_config ford_init(uint16_t param) {
       ret = BUILD_SAFETY_CFG(ford_rx_checks, FORD_LONG_TX_MSGS);
     }
   }
+
+  // BluePilot: regen coasting
+  const uint16_t FORD_PARAM_BP_REGEN_BLEND = 0x4000U;
+  ford_bp_regen_blend = GET_FLAG(safety_setup.current_safety_param_sp, FORD_PARAM_BP_REGEN_BLEND);
+  // End BluePilot
 
   // BluePilot: its startup bits (which check runs; BluePilot's own lateral's pinion source): the pinion RX check applies
   // only when it is consumed. The 16-byte Fords have no pinion geometry (classic/values.py), and their RX checks no 8-byte
