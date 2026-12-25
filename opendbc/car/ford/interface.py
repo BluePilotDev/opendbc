@@ -50,6 +50,8 @@ class CarInterface(CarInterfaceBase):
     CS.steering_returns += [(bytes(f[1]), f[2] == returned) for _, frames in can_packets for f in frames
                                  if f[2] in (rejected, returned) and f[0] in STEERING_ADDRS]
     del CS.steering_returns[:-STEERING_RETURNS_KEPT]
+    # BluePilot (bp-full): the car's own 0x443 and 0x227 with their bytes, for the trailer-light relay (trailer_light.py)
+    CS.bp.trailer_light.observe(can_packets)
     return super().update(can_packets)
 
   @staticmethod

@@ -14,6 +14,7 @@ from opendbc.sunnypilot.car.ford.bluepilot.icbm import IcbmExt  # BluePilot (bp-
 from opendbc.sunnypilot.car.ford.bluepilot.hud_ext import HudExt  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.bluepilot.lka_ext import LkaExt  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.bluepilot import turn_request  # BluePilot (bp-full)
+from opendbc.sunnypilot.car.ford.bluepilot.trailer_light import TrailerLight  # BluePilot (bp-full)
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
@@ -51,6 +52,7 @@ class CarController(CarControllerBase):
     self.bp_icbm = IcbmExt()  # BluePilot (bp-full)
     self.bp_hud = HudExt(CP)  # BluePilot (bp-full)
     self.bp_lka = LkaExt(CP)  # BluePilot (bp-full): Ford's own lane keeping while openpilot isn't steering
+    self.bp_trailer_light = TrailerLight(CP)  # BluePilot (bp-full): the trailer side view on the turn signal
 
     self.apply_curvature_last = 0
     self.anti_overshoot_curvature_last = 0
@@ -204,6 +206,8 @@ class CarController(CarControllerBase):
     # the camera's IPMA_Data and ACCDATA_3 are not replaced on TRON platforms
     if not self.CP.flags & FordFlags.TRON:
       can_sends.extend(self.bp_hud.update(CC, CC_SP, CS, main_on, steer_alert, fcw_alert, self.packer, self.CAN, self.frame))
+    # BluePilot (bp-full): the trailer-light relay, with its safety bit only (sunnypilot/car/ford/bluepilot/trailer_light.py)
+    can_sends.extend(self.bp_trailer_light.update(CC_SP, CS, self.CAN, self.frame))
 
     new_actuators = actuators.as_builder()
     new_actuators.curvature = self.apply_curvature_last

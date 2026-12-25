@@ -22,6 +22,9 @@
 #define FORD_Lane_Assist_Data3_FD1 0x3CCU   // RX from PSCM, its lane-centering status (CAN FD)
 #define FORD_TrailerAid_Data2      0x417U   // RX from PSCM, its lane-centering status (the 2020-24 Explorer's programs)
 #define FORD_LaneChange_Disp       0x4D6U   // BluePilot: TX by OP, CAN FD cluster lane-change display
+#define FORD_TrailerInfo_FD1       0x443U   // BluePilot: RX from GWM and TX by OP to the camera side, the trailer-light relay
+#define FORD_APIM_Request_1_FD1    0x227U   // BluePilot: RX from GWM and TX by OP to the camera side, the trailer-light relay
+#define FORD_Gear_Shift_by_Wire_FD1 0x5AU   // BluePilot: RX from GWM, the shifter's position, for the trailer-light relay
 
 // CAN bus numbers.
 #define FORD_MAIN_BUS 0U
@@ -143,6 +146,175 @@ static void ford_lka_hold(bool lat_active) {
   }
 }
 
+// BluePilot: the trailer-light relay, a Ford's trailer side view on the turn signal (any CAN FD Ford, not the 16-byte
+// Fords; driven on an F-150 Lightning). The camera side of the harness is told a trailer light is plugged in (TrailerInfo_FD1 0x443,
+// TrlrLampCnnct_B_Actl) with a 0.9 m trailer (APIM_Request_Signals_1_FD1 0x227, Btt_L_Actl2), what the truck itself
+// reports with a light plugged in, so it shows its own trailer side view while the stalk is held. Nothing is invented:
+// openpilot may send only the car's own frame of each, fresh, either unchanged or with that one field changed, and
+// changed only while the car's own field says no light and no length.
+// The light is on for a session: it starts when the stalk is held to one side in a forward gear and lasts until the
+// truck is stopped with the stalk in neutral, or is in Park or Reverse. Taking the light away while the truck moves
+// turns its blind-spot monitoring off until it stops (route 0000006b), so the session doesn't end with the stalk; and
+// a shorter trailer turns it off at once (route 0000006a), so the length is exactly 0.9 m.
+// The panda's limits are a margin later than the host's, so the host always stops first and a copy already on its way
+// is never refused: the session ends FORD_TRLR_END_GRACE_US after the panda sees it end (the host stops when it does,
+// a few ms later); a copy of the car's frame before its latest counts while the latest is under FORD_TRLR_PREV_US old.
+// While a changed copy holds, the car's own frame is not forwarded to the camera side, so the two don't alternate (the
+// view flips every second); the hold ends with the session, and FORD_TRLR_HOLD_US after the last changed copy, so a
+// host that stops sending hands the camera side back to the car's own frames
+#define FORD_TRLR_FRESH_US 1500000U          // the car sends both at 1 Hz
+#define FORD_TRLR_HOLD_US 1200000U           // a little over the car's 1 s
+#define FORD_TRLR_INPUT_FRESH_US 300000U     // the stalk (10 Hz) and the gear (10 Hz)
+#define FORD_TRLR_MIN_GAP_US 100000U         // a changed copy of each at most every 100 ms (the host: 150 ms)
+#define FORD_TRLR_END_GRACE_US 500000U       // changed copies still allowed this long after the session's end
+#define FORD_TRLR_PREV_US 200000U            // a copy of the car's frame before its latest, while the latest is this new
+#define FORD_TRLR_LEN_NO_DATA 126U           // Btt_L_Actl2's raw value for no length
+#define FORD_TRLR_LEN 9U                     // 0.9 m (0.1 m per bit): what the truck reports with a light plugged in
+#define FORD_GEAR_PARK 0U                    // TrnRng_D_RqGsm
+#define FORD_GEAR_REVERSE 1U
+
+static bool ford_trlr_fresh(bool seen, uint32_t ts, uint32_t limit) {
+  return seen && (safety_get_ts_elapsed(safety_ts, ts) < limit);
+}
+
+static bool ford_turn_signal_on(void) {
+  const bool side = (safety.ford_turn_stalk == 1U) || (safety.ford_turn_stalk == 2U);
+  return side && ford_trlr_fresh(true, safety.ford_turn_stalk_ts, FORD_TRLR_INPUT_FRESH_US);
+}
+
+static bool ford_trlr_gear_fresh(void) {
+  return ford_trlr_fresh(safety.ford_gear_seen, safety.ford_gear_ts, FORD_TRLR_INPUT_FRESH_US);
+}
+
+// Drive, Sport or Low: a session starts only in these
+static bool ford_forward_gear(void) {
+  return (safety.ford_gear >= 3U) && (safety.ford_gear <= 5U) && ford_trlr_gear_fresh();
+}
+
+// the session's end: stopped with the stalk in neutral, or Park or Reverse (a trailer light turns the rear parking
+// sensors off)
+static bool ford_trlr_end_condition(void) {
+  const bool park_or_reverse = (safety.ford_gear == FORD_GEAR_PARK) || (safety.ford_gear == FORD_GEAR_REVERSE);
+  return (!safety.vehicle_moving && !ford_turn_signal_on()) || park_or_reverse;
+}
+
+// called on every frame that moves the session: the stalk, the gear, the standstill flag
+static void ford_trlr_update_session(void) {
+  if (ford_turn_signal_on() && ford_forward_gear()) {
+    safety.ford_trlr_active = true;
+    safety.ford_trlr_ending = false;
+  } else if (safety.ford_trlr_active) {
+    if (!ford_trlr_end_condition()) {
+      safety.ford_trlr_ending = false;
+    } else if (!safety.ford_trlr_ending) {
+      safety.ford_trlr_ending = true;
+      safety.ford_trlr_end_ts = safety_ts;
+    } else if (safety_get_ts_elapsed(safety_ts, safety.ford_trlr_end_ts) >= FORD_TRLR_END_GRACE_US) {
+      safety.ford_trlr_active = false;
+      safety.ford_trlr_ending = false;
+      safety.ford_trlr_info_held = false;
+      safety.ford_trlr_len_held = false;
+    } else {
+      // ending, within the grace
+    }
+  } else {
+    // no session
+  }
+}
+
+// the session, with its end's grace, while the stalk and the gear keep coming. The bit is checked by every caller:
+// ford_trlr_tx_443/227 before a changed copy, and ford_trlr_held only once one of those has set the hold
+static bool ford_trlr_session_on(void) {
+  const bool in_grace = !safety.ford_trlr_ending ||
+                        (safety_get_ts_elapsed(safety_ts, safety.ford_trlr_end_ts) < FORD_TRLR_END_GRACE_US);
+  const bool inputs = ford_trlr_fresh(true, safety.ford_turn_stalk_ts, FORD_TRLR_INPUT_FRESH_US) && ford_trlr_gear_fresh();
+  return safety.ford_trlr_active && in_grace && inputs;
+}
+
+// a changed copy: in a session, spaced from the last
+static bool ford_trlr_changed_allowed(bool held, uint32_t last_tx_ts) {
+  const bool spaced = !held || (safety_get_ts_elapsed(safety_ts, last_tx_ts) >= FORD_TRLR_MIN_GAP_US);
+  return ford_trlr_session_on() && spaced;
+}
+
+// msg is ref, the car's frame, but in the bits of mask in byte changed_byte
+static bool ford_trlr_copy(const CANPacket_t *msg, const uint8_t ref[8], uint32_t changed_byte, uint8_t mask) {
+  bool copy = true;
+  for (uint32_t i = 0U; i < 8U; i++) {
+    const uint8_t keep = (i == changed_byte) ? (uint8_t)(~mask) : 0xFFU;
+    copy = copy && ((msg->data[i] & keep) == (ref[i] & keep));
+  }
+  return copy;
+}
+
+static bool ford_trlr_held(bool held, uint32_t last_tx_ts) {
+  return held && ford_trlr_session_on() && (safety_get_ts_elapsed(safety_ts, last_tx_ts) < FORD_TRLR_HOLD_US);
+}
+
+// the car's frame msg copies, one whose field is free (no light, no length): its latest, or the one before while the
+// latest is new. 0 if neither. A latest that isn't free doesn't hide the one before: a real light plugged in just
+// before a copy of the frame without it arrives
+static const uint8_t *ford_trlr_ref(const CANPacket_t *msg, const uint8_t latest[8], const uint8_t prev[8], uint32_t latest_ts,
+                                    bool prev_seen, uint32_t changed_byte, uint8_t mask, bool latest_free, bool prev_free) {
+  const uint8_t *ref = NULL;
+  if (latest_free && ford_trlr_copy(msg, latest, changed_byte, mask)) {
+    ref = latest;
+  } else if (prev_free && prev_seen && (safety_get_ts_elapsed(safety_ts, latest_ts) < FORD_TRLR_PREV_US) &&
+             ford_trlr_copy(msg, prev, changed_byte, mask)) {
+    ref = prev;
+  } else {
+    // a copy of neither
+  }
+  return ref;
+}
+
+static bool ford_trlr_tx_443(const CANPacket_t *msg) {
+  bool allowed = false;
+  const bool fresh = ford_trlr_fresh(safety.ford_trlr_info_seen, safety.ford_trlr_info_ts, FORD_TRLR_FRESH_US);
+  const uint8_t *ref = ford_trlr_ref(msg, safety.ford_trlr_info, safety.ford_trlr_info_prev, safety.ford_trlr_info_ts,
+                                     safety.ford_trlr_info_prev_seen, 0U, 0x80U,
+                                     (safety.ford_trlr_info[0] & 0x80U) == 0U,         // no light plugged in
+                                     (safety.ford_trlr_info_prev[0] & 0x80U) == 0U);
+  if (safety_setup.ford_trailer_light && fresh && (ref != NULL)) {
+    if ((msg->data[0] & 0x80U) != 0U) {
+      allowed = ford_trlr_changed_allowed(safety.ford_trlr_info_held, safety.ford_trlr_info_tx_ts);
+      if (allowed) {
+        safety.ford_trlr_info_held = true;
+        safety.ford_trlr_info_tx_ts = safety_ts;
+      }
+    } else {
+      allowed = true;  // the car's own frame, sooner than forwarding: ends the hold
+      safety.ford_trlr_info_held = false;
+    }
+  }
+  return allowed;
+}
+
+static bool ford_trlr_tx_227(const CANPacket_t *msg) {
+  bool allowed = false;
+  const bool fresh = ford_trlr_fresh(safety.ford_trlr_len_seen, safety.ford_trlr_len_ts, FORD_TRLR_FRESH_US);
+  const uint8_t *ref = ford_trlr_ref(msg, safety.ford_trlr_len, safety.ford_trlr_len_prev, safety.ford_trlr_len_ts,
+                                     safety.ford_trlr_len_prev_seen, 6U, 0xFEU,
+                                     (safety.ford_trlr_len[6] >> 1) == FORD_TRLR_LEN_NO_DATA,  // no length of its own
+                                     (safety.ford_trlr_len_prev[6] >> 1) == FORD_TRLR_LEN_NO_DATA);
+  if (safety_setup.ford_trailer_light && fresh && (ref != NULL)) {
+    const uint8_t length = msg->data[6] >> 1;  // Signal: Btt_L_Actl2
+    if (length == FORD_TRLR_LEN_NO_DATA) {
+      allowed = true;  // the car's own frame, sooner than forwarding: ends the hold
+      safety.ford_trlr_len_held = false;
+    } else if (length == FORD_TRLR_LEN) {
+      allowed = ford_trlr_changed_allowed(safety.ford_trlr_len_held, safety.ford_trlr_len_tx_ts);
+      if (allowed) {
+        safety.ford_trlr_len_held = true;
+        safety.ford_trlr_len_tx_ts = safety_ts;
+      }
+    } else {
+      // any other length: refused (a shorter trailer turns blind-spot monitoring off)
+    }
+  }
+  return allowed;
+}
+
 // BluePilot: regen coasting (SP param bit 14), set in ford_init: propulsion requests may go down to -1.6 m/s^2
 static bool ford_bp_regen_blend = false;
 // End BluePilot
@@ -154,6 +326,13 @@ static bool ford_fwd_hook(int bus_num, int addr) {
     if (safety.ford_lka_hold_frames > 0U) {
       safety.ford_lka_hold_frames--;
     }
+  }
+  // BluePilot: the trailer-light relay holds the car's own frames from the camera side while its copies are sent
+  if ((bus_num == 0) && (addr == 0x443)) {  // TrailerInfo_FD1
+    block_msg = ford_trlr_held(safety.ford_trlr_info_held, safety.ford_trlr_info_tx_ts);
+  }
+  if ((bus_num == 0) && (addr == 0x227)) {  // APIM_Request_Signals_1_FD1
+    block_msg = ford_trlr_held(safety.ford_trlr_len_held, safety.ford_trlr_len_tx_ts);
   }
   return block_msg;
 }
@@ -235,6 +414,41 @@ static void ford_rx_hook(const CANPacket_t *msg) {
 
   if (msg_matches(msg, FORD_Steering_Data_FD1, FORD_MAIN_BUS)) {
     safety.mads_button_press = GET_BIT(msg, 40U) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
+
+    // BluePilot: the trailer-light relay. Signal: TurnLghtSwtch_D_Stat
+    safety.ford_turn_stalk = (msg->data[0] >> 4) & 0x3U;
+    safety.ford_turn_stalk_ts = safety_ts;
+  }
+
+  // BluePilot: the trailer-light relay's sources, RX checked only with its bit (ford_init)
+  if (msg_matches(msg, FORD_TrailerInfo_FD1, FORD_MAIN_BUS)) {
+    for (uint32_t i = 0U; i < 8U; i++) {
+      safety.ford_trlr_info_prev[i] = safety.ford_trlr_info[i];
+      safety.ford_trlr_info[i] = msg->data[i];
+    }
+    safety.ford_trlr_info_prev_seen = safety.ford_trlr_info_seen;
+    safety.ford_trlr_info_seen = true;
+    safety.ford_trlr_info_ts = safety_ts;
+  }
+  if (msg_matches(msg, FORD_APIM_Request_1_FD1, FORD_MAIN_BUS)) {
+    for (uint32_t i = 0U; i < 8U; i++) {
+      safety.ford_trlr_len_prev[i] = safety.ford_trlr_len[i];
+      safety.ford_trlr_len[i] = msg->data[i];
+    }
+    safety.ford_trlr_len_prev_seen = safety.ford_trlr_len_seen;
+    safety.ford_trlr_len_seen = true;
+    safety.ford_trlr_len_ts = safety_ts;
+  }
+  if (msg_matches(msg, FORD_Gear_Shift_by_Wire_FD1, FORD_MAIN_BUS)) {
+    // Signal: TrnRng_D_RqGsm
+    safety.ford_gear = msg->data[6] & 0xFU;
+    safety.ford_gear_seen = true;
+    safety.ford_gear_ts = safety_ts;
+  }
+  // the session moves with the stalk, the gear and the standstill flag
+  if (msg_matches(msg, FORD_Steering_Data_FD1, FORD_MAIN_BUS) || msg_matches(msg, FORD_Gear_Shift_by_Wire_FD1, FORD_MAIN_BUS) ||
+      msg_matches(msg, FORD_DesiredTorqBrk, FORD_MAIN_BUS)) {
+    ford_trlr_update_session();
   }
 
   // BluePilot: the steering module's lane-centering status, for the camera's Lane_Assist_Data1
@@ -428,6 +642,14 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     }
   }
 
+  // BluePilot: the trailer-light relay, toward the camera side only (TX lists: bus 2)
+  if ((msg->addr == FORD_TrailerInfo_FD1) && !ford_trlr_tx_443(msg)) {
+    tx = false;
+  }
+  if ((msg->addr == FORD_APIM_Request_1_FD1) && !ford_trlr_tx_227(msg)) {
+    tx = false;
+  }
+
   return tx;
 }
 
@@ -506,6 +728,31 @@ static safety_config ford_init(uint16_t param) {
     FORD_FIRMWARE_RX_CHECK
   };
 
+  // BluePilot: the trailer-light relay's sources, beside each CAN FD list above, only with its bit. Both relayed frames
+  // come at 1 Hz and on change, like 0x417; the gear at 10 Hz
+  #define FORD_TRAILER_LIGHT_RX_CHECKS \
+    {.msg = {{FORD_TrailerInfo_FD1, 0, 8, 1U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .ignore_frequency_check = true}, { 0 }, { 0 }}}, \
+    {.msg = {{FORD_APIM_Request_1_FD1, 0, 8, 1U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true, .ignore_frequency_check = true}, { 0 }, { 0 }}}, \
+    {.msg = {{FORD_Gear_Shift_by_Wire_FD1, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+
+  static const RxCheck ford_canfd_trailer_light_rx_checks[] = {
+    FORD_COMMON_RX_CHECKS
+    {.msg = {{FORD_Lane_Assist_Data3_FD1, 0, 8, 33U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    FORD_TRAILER_LIGHT_RX_CHECKS
+  };
+  static const RxCheck ford_canfd_pinion_trailer_light_rx_checks[] = {
+    FORD_COMMON_RX_CHECKS
+    {.msg = {{FORD_Lane_Assist_Data3_FD1, 0, 8, 33U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    FORD_PINION_RX_CHECK
+    FORD_TRAILER_LIGHT_RX_CHECKS
+  };
+  static const RxCheck ford_canfd_firmware_trailer_light_rx_checks[] = {
+    FORD_COMMON_RX_CHECKS
+    {.msg = {{FORD_Lane_Assist_Data3_FD1, 0, 8, 33U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    FORD_FIRMWARE_RX_CHECK
+    FORD_TRAILER_LIGHT_RX_CHECKS
+  };
+
   #define FORD_COMMON_TX_MSGS \
     {FORD_Steering_Data_FD1, 0, 8, .check_relay = false}, \
     {FORD_Steering_Data_FD1, 2, 8, .check_relay = false}, \
@@ -513,9 +760,16 @@ static safety_config ford_init(uint16_t param) {
     {FORD_Lane_Assist_Data1, 0, 8, .check_relay = true, .disable_static_blocking = true},  \
     {FORD_IPMA_Data, 0, 8, .check_relay = true},          \
 
+  // BluePilot: the trailer-light relay's copies toward the camera side. Refused by ford_tx_hook without its bit; never
+  // statically blocked, so the car's own frames reach the camera side but while ford_fwd_hook holds them
+  #define FORD_TRAILER_LIGHT_TX_MSGS \
+    {FORD_APIM_Request_1_FD1, 2, 8, .check_relay = false}, \
+    {FORD_TrailerInfo_FD1, 2, 8, .check_relay = false},    \
+
 #ifdef ALLOW_DEBUG
   static const CanMsg FORD_CANFD_LONG_TX_MSGS[] = {
     FORD_COMMON_TX_MSGS
+    FORD_TRAILER_LIGHT_TX_MSGS
     {FORD_ACCDATA, 0, 8, .check_relay = true},
     {FORD_LateralMotionControl2, 0, 8, .check_relay = true},
   };
@@ -523,6 +777,7 @@ static safety_config ford_init(uint16_t param) {
   // BluePilot: the same with the cluster lane-change display (BluePilot's lane-change display bit)
   static const CanMsg FORD_CANFD_LONG_LANE_CHANGE_TX_MSGS[] = {
     FORD_COMMON_TX_MSGS
+    FORD_TRAILER_LIGHT_TX_MSGS
     {FORD_ACCDATA, 0, 8, .check_relay = true},
     {FORD_LateralMotionControl2, 0, 8, .check_relay = true},
     {FORD_LaneChange_Disp, 0, 8, .check_relay = true},
@@ -563,6 +818,7 @@ static safety_config ford_init(uint16_t param) {
 
   static const CanMsg FORD_CANFD_STOCK_TX_MSGS[] = {
     FORD_COMMON_TX_MSGS
+    FORD_TRAILER_LIGHT_TX_MSGS
     {FORD_LateralMotionControl2, 0, 8, .check_relay = true},
   };
 
@@ -570,6 +826,7 @@ static safety_config ford_init(uint16_t param) {
   // blocked and openpilot sends it. Without the bit the camera's own 0x4D6 reaches the cluster.
   static const CanMsg FORD_CANFD_STOCK_LANE_CHANGE_TX_MSGS[] = {
     FORD_COMMON_TX_MSGS
+    FORD_TRAILER_LIGHT_TX_MSGS
     {FORD_LateralMotionControl2, 0, 8, .check_relay = true},
     {FORD_LaneChange_Disp, 0, 8, .check_relay = true},
   };
@@ -597,6 +854,9 @@ static safety_config ford_init(uint16_t param) {
   safety_setup.ford_lka_fwd_available = ford_canfd || ford_status_417;
   safety.ford_lc_held = false;
   safety.ford_lka_hold_frames = 0U;
+  // BluePilot: the trailer-light relay (set by car init from its setting), never on the 16-byte Fords
+  const uint16_t FORD_PARAM_BP_TRAILER_LIGHT = 0x2000U;
+  safety_setup.ford_trailer_light = ford_canfd && !GET_FLAG(param, FORD_PARAM_TRON) && GET_FLAG(param, FORD_PARAM_BP_TRAILER_LIGHT);
 
   safety_config ret;
   if (ford_canfd) {
@@ -641,7 +901,8 @@ static safety_config ford_init(uint16_t param) {
   const uint16_t FORD_PARAM_SP_BPC_NO_PINION = 0xFFE0U;  // every bit but the pinion bits, 0-4
   const uint16_t param_sp = GET_FLAG(param, FORD_PARAM_TRON) ? (safety_setup.current_safety_param_sp & FORD_PARAM_SP_BPC_NO_PINION)
                                                              : safety_setup.current_safety_param_sp;
-  if (ford_bp_init(param_sp)) {
+  const bool bp_pinion = ford_bp_init(param_sp);
+  if (bp_pinion) {
     if (ford_canfd) {
       SET_RX_CHECKS(ford_canfd_pinion_rx_checks, ret);
     } else if (ford_status_417) {
@@ -664,6 +925,17 @@ static safety_config ford_init(uint16_t param) {
     }
   } else {
     // stock, or BluePilot's own lateral without its pinion source: the lists above as built
+  }
+
+  // BluePilot: the trailer-light relay's sources (CAN FD only, never the 16-byte Fords)
+  if (safety_setup.ford_trailer_light) {
+    if (bp_pinion) {
+      SET_RX_CHECKS(ford_canfd_pinion_trailer_light_rx_checks, ret);
+    } else if (BP_HOST_STATE.firmware) {
+      SET_RX_CHECKS(ford_canfd_firmware_trailer_light_rx_checks, ret);
+    } else {
+      SET_RX_CHECKS(ford_canfd_trailer_light_rx_checks, ret);
+    }
   }
   return ret;
 }

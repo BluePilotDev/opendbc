@@ -17,7 +17,9 @@ from collections import namedtuple
 from opendbc.can import CANDefine
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.values import CAR, DBC, FordFlags
+from opendbc.sunnypilot.car.ford.bluepilot.trailer_light import TrailerLightFrames, blind_spot_off, trailer_light_on
 from opendbc.sunnypilot.car.ford.bluepilot.gps_ext import NAV_MESSAGES as GPS_NAV_MESSAGES, car_state_bp_gps
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -123,10 +125,15 @@ class CarStateExt:
     self.car_state_bp: dict = {}
     self.park_aid_seen: dict[str, tuple[int, int]] = {}  # frame timestamp and age in updates per message
     self.lane_change_disp_stock: dict | None = None  # the camera's last 0x4D6 frame, once one has arrived
+    self.trailer_light = TrailerLightFrames(CP, CanBus(CP).main)  # the car's own 0x443 and 0x227 (trailer_light.py)
     self.regen_power_limit_kw = None  # what the pack will take now; None without FORD_FLAG_BP_CHARGING_DATA
     # The host sets this once its cereal has CarStateBP.illumination. Until then the field stays out of car_state_bp:
     # a host without it fails to publish carStateBP on a key it doesn't know (this repo's pin can move ahead of the host).
     self.publish_illumination = False
+    # Turn Signal Views (trailer_light.py): a side with blind-spot monitoring off reads as occupied. The host sets
+    # publish_blind_spot_off once its cereal has CarStateBP.blindSpotMonitoringOff, as for the illumination
+    self.blind_spot_guard = trailer_light_on(CP) and bool(CP.flags & FordFlags.HAS_BSM)
+    self.publish_blind_spot_off = False
     if _canfd_automatic(CP):
       self.canfd_shifter_values = CANDefine(DBC[CP.carFingerprint][Bus.pt]).dv["Gear_Shift_by_Wire_FD1"]["TrnRng_D_RqGsm"]
 
@@ -144,6 +151,12 @@ class CarStateExt:
       self.regen_power_limit_kw = cp.vl["Battery_Traction_5_FD1"]["BattTrac2_Pw_ChrgInst"] / 1000.0
     if self.publish_illumination:
       self.car_state_bp["illumination"] = self.illumination(cp)
+    if self.blind_spot_guard:
+      left_off, right_off = blind_spot_off(cp_cam)  # CAN FD: the blind-spot frames are on the camera bus
+      ret.leftBlindspot = ret.leftBlindspot or left_off
+      ret.rightBlindspot = ret.rightBlindspot or right_off
+      if self.publish_blind_spot_off:
+        self.car_state_bp["blindSpotMonitoringOff"] = left_off or right_off
     if self.CP.flags & FordFlags.CANFD and cp_cam.ts_nanos["LaneChange_Disp"]["LaneChgStat_D_Dsply"] > 0:
       self.lane_change_disp_stock = dict(cp_cam.vl["LaneChange_Disp"])
 

@@ -9,11 +9,14 @@ from opendbc.car.ford.values import CarControllerParams, FordFlags
 from opendbc.sunnypilot.car.ford.bluepilot import fordcan_ext
 from opendbc.sunnypilot.car.ford.bluepilot.lane_change_ui import FORD_SAFETY_BP_LANE_CHANGE_UI, LANE_CHANGE_PARAMS, LaneChangeUi
 from opendbc.sunnypilot.car.ford.bluepilot.published import published_bool
+from opendbc.sunnypilot.car.ford.bluepilot.trailer_light import TRAILER_LIGHT_PARAMS
 
-# setting: BP7's default when the host doesn't publish it
+# setting: BP7's default when the host doesn't publish it. The host publishes every one listed here (controlsd_ext), so
+# the trailer-light relay's settings ride along
 HUD_PARAMS = {
   "send_hands_free_cluster_msg": False,
   **LANE_CHANGE_PARAMS,
+  **TRAILER_LIGHT_PARAMS,
 }
 BARS_WINDOW = 400  # frames the distance bars stay shown after a change (BP7: <= 400, so 401 frames)
 
