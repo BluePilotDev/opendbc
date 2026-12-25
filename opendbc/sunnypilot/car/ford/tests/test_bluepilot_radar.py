@@ -11,7 +11,7 @@ from opendbc.car.ford.interface import CarInterface
 from opendbc.car.ford.radar_interface import DELPHI_MRR_RADAR_RANGE_COVERAGE, RadarInterface
 from opendbc.car.ford.values import DBC, RADAR
 from opendbc.sunnypilot.car.ford.bluepilot.radar_ext import SteerAssistRadar
-from opendbc.sunnypilot.car.ford.bluepilot.radar_mrr import DELPHI_MRR_COAST, DELPHI_MRR_CONFIRM
+from opendbc.sunnypilot.car.ford.bluepilot.radar_mrr import DELPHI_MRR_COAST, DELPHI_MRR_CONFIRM, DelphiMrrCanParser
 
 
 def msg(d_long, v_long=-1.0, d_lat=0.0, confidence=3):
@@ -267,23 +267,27 @@ class TestDelphiMrr16HzAndTracker(unittest.TestCase):
     self.assertEqual(len(rd5.points), 0)
 
   def test_v_ego_requires_valid_qf_and_expires_when_stale(self):
+    rcp = self.ri.rcp
+    assert isinstance(rcp, DelphiMrrCanParser)
+
     # Invalid quality flag (Qf != 3) must keep v_ego None and never enable moving long-vehicle merge
     for p in range(DELPHI_MRR_CONFIRM):
       rd = self.send_pair(p, long_dets=[(50.0, 0.0, 0.0), (56.5, 0.0, 0.0)], v_ego=25.0, qf=1)
-    self.assertIsNone(self.ri.rcp.v_ego)
+    self.assertIsNone(rcp.v_ego)
     self.assertEqual(len(rd.points), 2)
 
     # Fresh valid 0x415 (Qf == 3) enables v_ego and merges moving semi-truck reflections into 1 track
     for p in range(DELPHI_MRR_CONFIRM, DELPHI_MRR_CONFIRM + 3):
       rd = self.send_pair(p, long_dets=[(50.0, 0.0, 0.0), (56.5, 0.0, 0.0)], v_ego=25.0, qf=3)
-    self.assertAlmostEqual(self.ri.rcp.v_ego, 25.0, places=2)
+    assert rcp.v_ego is not None
+    self.assertAlmostEqual(rcp.v_ego, 25.0, places=2)
     self.assertEqual(len(rd.points), 1)
     self.assertAlmostEqual(rd.points[0].dRel, 50.0, delta=0.5)
 
     # Drop 0x415 for > 0.20 s (4 pairs = 0.24 s): v_ego expires back to None
     for p in range(DELPHI_MRR_CONFIRM + 3, DELPHI_MRR_CONFIRM + 8):
       self.send_pair(p, long_dets=[(50.0, 0.0, 0.0)], v_ego=None)
-    self.assertIsNone(self.ri.rcp.v_ego)
+    self.assertIsNone(rcp.v_ego)
 
   def test_reverse_freeze_resets_tracker_with_monotonic_ids(self):
     for p in range(DELPHI_MRR_CONFIRM):
