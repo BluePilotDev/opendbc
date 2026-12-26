@@ -10,15 +10,21 @@ Called at 50 Hz from the longitudinal block of opendbc/car/ford/carcontroller.py
 from CarControlSP.leadOne (sunnypilot copies radarState.leadOne into it); the settings from
 CarControlSP.params (BPX_LONG_PARAMS), which the host publishes.
 """
+from collections import deque, namedtuple
+
 import numpy as np
 
-from opendbc.car.ford.values import CarControllerParams
+from opendbc.car.ford.values import CAR, CarControllerParams
+from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import FORD_FLAG_BP_HEV_CLUSTER_DATA
 from opendbc.sunnypilot.car.ford.bluepilot.published import published_bool
+from opendbc.sunnypilot.car.ford.bluepilot.values_bp import (FORD_REGEN_MASS_DEFAULT_KG, FORD_REGEN_MASS_KG, REGEN_MIN_GAS,
+                                                             FordSafetyFlagsBP)
 
 # setting: BP7's default when the host doesn't publish it
 BPX_LONG_PARAMS = {
   "disable_BP_long_UI": False,
   "disable_downhill_comp_UI": False,
+  "BPLongRegenBlend": False,
 }
 
 MAX_URBAN_SPEED_MPH = 45.0
@@ -30,15 +36,138 @@ BRAKE_ACTUATE_RELEASE = -0.06
 PRECHARGE_ACTUATE_TARGET = -0.12
 PRECHARGE_ACTUATE_RELEASE = -0.06
 
+INACTIVE_GAS = CarControllerParams.INACTIVE_GAS
+MIN_GAS = CarControllerParams.MIN_GAS
+
+# Regen coasting: decel goes through a negative propulsion request (regen) and the brake flag only comes in for real
+# braking. Thresholds are on pitch-compensated accel: flag on below `on`, off above `off`.
+BrakeThresholds = namedtuple('BrakeThresholds', ['on', 'off'])
+BRAKE_STOCK = BrakeThresholds(on=BRAKE_ACTUATE_TARGET, off=BRAKE_ACTUATE_RELEASE)
+BRAKE_REGEN = BrakeThresholds(on=-0.55, off=-0.40)  # panda floor at MIN_GAS
+# Hybrid: regen flattens out past a request of about -0.25 (-0.5 delivers about -0.34), and the car blends its own regen into
+# a light brake request, so the brake flag comes in earlier than on an EV. Measured on the F-150 hybrid.
+BRAKE_REGEN_HYBRID = BrakeThresholds(on=-0.30, off=-0.15)
+REGEN_EV_CARS = (CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_MUSTANG_MACH_E_MK1_5)
+REGEN_MIN_SPEED = 3.0  # m/s; below this (and when stopping) regen is off
+
+# Deep regen. On the Mach-E the car delivers ~0.63-0.66x of a propulsion request (+ drag), so a planned decel
+# deeper than REGEN_CAL_KNEE is requested REGEN_CAL_SLOPE times deeper. Everything else works in planned-decel units.
+REGEN_CAL_KNEE = 0.3
+REGEN_CAL_SLOPE = 1.5
+REGEN_LIMIT_MARGIN = 0.95  # share of the pack's charge-power limit regen is assumed to use
+FRICTION_BACKUP_MIN_REQUEST = 0.3  # m/s^2: the failing-regen backup needs at least this much brake request
+
+
+def regen_request(decel):
+  """Propulsion request (negative) that makes the car decelerate by the planned `decel` (negative)."""
+  if decel >= -REGEN_CAL_KNEE:
+    return decel
+  return -(REGEN_CAL_KNEE + (-decel - REGEN_CAL_KNEE) * REGEN_CAL_SLOPE)
+
+
+def regen_decel(request):
+  """Inverse of regen_request."""
+  if request >= -REGEN_CAL_KNEE:
+    return request
+  return -(REGEN_CAL_KNEE + (-request - REGEN_CAL_KNEE) / REGEN_CAL_SLOPE)
+
+
+REGEN_PLAN_FLOOR = regen_decel(REGEN_MIN_GAS)  # deepest planned decel propulsion regen covers: -1.167
+BRAKE_REGEN_DEEP = BrakeThresholds(on=REGEN_PLAN_FLOOR - 0.05, off=REGEN_PLAN_FLOOR + 0.1)
+
+
+def regen_floor(panda_floor, limit_kw, v_ego, mass_kg):
+  """Deepest regen to ask for: the panda's floor, or shallower when the pack can't absorb it. None limit: the floor."""
+  if limit_kw is None:
+    return panda_floor
+  return max(panda_floor, -REGEN_LIMIT_MARGIN * limit_kw * 1000. / (mass_kg * max(v_ego, 1.)))
+
+
+def regen_thresholds(floor, panda_floor, hybrid=False):
+  """Brake flag thresholds: the friction brakes take over just past what regen can do."""
+  base = BRAKE_REGEN_DEEP if panda_floor == REGEN_PLAN_FLOOR else BRAKE_REGEN_HYBRID if hybrid else BRAKE_REGEN
+  if floor <= panda_floor:
+    return base
+  on = float(np.clip(floor - 0.05, base.on, BRAKE_STOCK.on))
+  return BrakeThresholds(on=on, off=float(np.clip(on + 0.15, base.off, BRAKE_STOCK.off)))
+
+
+class RegenShortfallMonitor:
+  """Flags regen that clearly under-delivers (aEgo vs the modeled answer to the request, held 2 s)."""
+  DT = 0.02  # 50 Hz
+  DELAY_FRAMES = 8
+  K = DT / (0.3 + DT)
+  MIN_DECEL = 0.25
+  SHORTFALL = 0.35  # m/s^2 less decel than expected
+  HOLD_FRAMES = 100
+
+  def __init__(self):
+    self.reset(0.0)
+
+  def reset(self, a_ego):
+    self.history = deque([a_ego] * self.DELAY_FRAMES, maxlen=self.DELAY_FRAMES)
+    self.expected = a_ego
+    self.count = 0
+
+  def update(self, regen_cmd, a_ego):
+    self.expected += self.K * (self.history[0] - self.expected)
+    self.history.append(regen_cmd)
+    short = self.expected < -self.MIN_DECEL and (a_ego - self.expected) > self.SHORTFALL
+    self.count = self.count + 1 if short else 0
+    return self.count >= self.HOLD_FRAMES
+
 
 class LongitudinalExt:
-  def __init__(self):
+  def __init__(self, CP=None, CP_SP=None):
     self.bp_accel_last = 0.0
     self.bp_speed_allow = False
     self.op_brake_actuate_last = False
+    self.accel_pred = INACTIVE_GAS  # AccPrpl_A_Pred to send: mirrors gas under regen coasting
+    self.regen_brake_on = False
+    self.regen_monitor = RegenShortfallMonitor()
+    self.regen_capable = CP is not None and bool(CP.flags & FORD_FLAG_BP_HEV_CLUSTER_DATA)  # hybrid/EV: ICE has no regen
+    self.regen_hybrid = self.regen_capable and CP is not None and CP.carFingerprint not in REGEN_EV_CARS
+    # the panda's gas floor is fixed at init: never go deeper than it
+    self.deep_regen_allowed = CP_SP is not None and bool(CP_SP.safetyParam & FordSafetyFlagsBP.REGEN_BLEND)
+    self.regen_mass_kg = FORD_REGEN_MASS_KG.get(CP.carFingerprint if CP is not None else None, FORD_REGEN_MASS_DEFAULT_KG)
 
-  def update(self, CC, CC_SP, CS, op_accel: float, op_gas: float, accel_due_to_pitch: float):
-    """Returns (accel, gas, brake_actuate, precharge_actuate) for the ACCDATA message."""
+  def _regen(self, CS, accel, gas, accel_due_to_pitch):
+    """Regen coasting on the final request. Returns (gas, brake_actuate, gas_floor)."""
+    deep = self.deep_regen_allowed
+    gas_floor = REGEN_MIN_GAS if deep else MIN_GAS
+    plan_floor = REGEN_PLAN_FLOOR if deep else MIN_GAS
+    floor = regen_floor(plan_floor, getattr(getattr(CS, 'bp', None), 'regen_power_limit_kw', None), CS.out.vEgo, self.regen_mass_kg)
+    thresholds = regen_thresholds(floor, plan_floor, self.regen_hybrid)
+    accel_pitch = accel + accel_due_to_pitch
+    if accel_pitch > thresholds.off:
+      self.regen_brake_on = False
+    elif accel_pitch < thresholds.on:
+      self.regen_brake_on = True
+
+    regen_only = False
+    if not self.regen_brake_on:
+      decel_req = min(accel, gas)  # any negative request is braking: gas is never positive while decelerating
+      if decel_req < 0.0:
+        gas = max(decel_req, floor)
+        regen_only = gas < 0.0
+    # backup: regen clearly under-delivering -> friction brakes, only when there is a real brake request for them
+    if regen_only and self.regen_monitor.update(gas, CS.out.aEgo) and accel_pitch < -FRICTION_BACKUP_MIN_REQUEST:
+      self.regen_brake_on = True
+    if not regen_only:
+      self.regen_monitor.reset(CS.out.aEgo)
+    if deep and regen_only:
+      gas = max(regen_request(gas), gas_floor)
+    if self.regen_brake_on or gas < gas_floor:
+      gas = INACTIVE_GAS
+    return gas, self.regen_brake_on, gas_floor
+
+  def update(self, CC, CC_SP, CS, op_accel: float, op_gas: float, accel_due_to_pitch: float, stopping: bool = False):
+    """Returns (accel, gas, brake_actuate, precharge_actuate) for the ACCDATA message. op_gas is the raw planner
+    request; with regen coasting off, one below the panda's floor means propulsion off."""
+    regen_active = (published_bool(CC_SP, "BPLongRegenBlend", BPX_LONG_PARAMS) and self.regen_capable and CC.longActive and
+                    not stopping and CS.out.vEgo > REGEN_MIN_SPEED)
+    if not regen_active and op_gas < MIN_GAS:
+      op_gas = INACTIVE_GAS
     disable_bp_long = published_bool(CC_SP, "disable_BP_long_UI", BPX_LONG_PARAMS)
     if published_bool(CC_SP, "disable_downhill_comp_UI", BPX_LONG_PARAMS) and accel_due_to_pitch < 0:
       accel_due_to_pitch = 0.
@@ -106,6 +235,15 @@ class LongitudinalExt:
         brake_actuate, precharge_actuate = bp_brake_actuate, bp_precharge_actuate
       self.bp_accel_last = bp_accel
 
+    gas_floor = MIN_GAS
+    self.accel_pred = INACTIVE_GAS
+    if regen_active:
+      gas, brake_actuate, gas_floor = self._regen(CS, accel, gas, accel_due_to_pitch)
+      precharge_actuate = brake_actuate
+      self.accel_pred = gas
+    else:
+      self.regen_brake_on = False
+
     # no brake and gas at the same time
     if brake_actuate:
       gas = CarControllerParams.INACTIVE_GAS
@@ -113,7 +251,7 @@ class LongitudinalExt:
     # clip to the panda's ACCDATA limits
     accel = float(np.clip(accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX))
     if gas != CarControllerParams.INACTIVE_GAS:
-      gas = float(np.clip(gas, CarControllerParams.MIN_GAS, CarControllerParams.ACCEL_MAX))
+      gas = float(np.clip(gas, gas_floor, CarControllerParams.ACCEL_MAX))
 
     self.op_brake_actuate_last = op_brake_actuate
     return accel, gas, brake_actuate, precharge_actuate

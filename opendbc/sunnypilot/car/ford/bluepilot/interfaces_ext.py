@@ -14,7 +14,9 @@ from opendbc.bluepilot_lateral.core.strategy import status_on_0x417
 from opendbc.car import structs
 from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.values import FordFlags, FordSafetyFlags
-from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import FORD_FLAG_BP_HEV_BATTERY_DATA, FORD_FLAG_BP_HEV_CLUSTER_DATA
+from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import (FORD_FLAG_BP_CHARGING_DATA, FORD_FLAG_BP_HEV_BATTERY_DATA,
+                                                                FORD_FLAG_BP_HEV_CLUSTER_DATA)
+from opendbc.sunnypilot.car.ford.bluepilot.values_bp import FordSafetyFlagsBP
 
 # Safety param bit (ford.h): restrict a CAN Ford to the stock TX set (no ACCDATA), so the car's
 # own ACC runs. Upstream's CAN Ford always gets the longitudinal set, so the bit is BluePilot's
@@ -47,6 +49,15 @@ def apply_ford_ext_params(ret: structs.CarParams, alpha_long: bool, fingerprint)
     ret.flags |= FORD_FLAG_BP_HEV_CLUSTER_DATA
   if all(addr in main_bus for addr in (0x07A, 0x24B, 0x24C)):  # Battery_Traction_1/3/4_FD1
     ret.flags |= FORD_FLAG_BP_HEV_BATTERY_DATA
+  # the pack's charge-power limit (0x24D) on a BEV (0x7B, pack current: hybrids don't send it)
+  if 0x24D in main_bus and 0x7B in main_bus:
+    ret.flags |= FORD_FLAG_BP_CHARGING_DATA
+
+
+def apply_regen_safety_param(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  """Deep regen coasting needs the live pack limit, so only a BEV that reports it may ask the panda for the deeper floor."""
+  if CP.brand == "ford" and CP.flags & FORD_FLAG_BP_CHARGING_DATA and int(params_dict.get("BPLongRegenBlend", 0) or 0) == 1:
+    CP_SP.safetyParam |= FordSafetyFlagsBP.REGEN_BLEND
 
 
 def apply_status_417_safety_param(CP: structs.CarParams) -> None:

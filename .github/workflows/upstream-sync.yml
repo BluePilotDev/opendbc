@@ -1,5 +1,5 @@
-# BluePilot: nightly upstream sync (spec: ford-op/bg-opendbc#18, ford-op/opendbc#136; the flow every BluePilot sync follows:
-# BluePilotDev/bluepilot#699). Fast-forwards `master` to sunnypilot/opendbc `master` and keeps one sync PR open from it into
+# BluePilot: nightly upstream sync (spec: ford-op/z-bg-opendbc-legacy#18, BluePilotDev/opendbc#136; the flow every BluePilot sync follows:
+# https://github.com/BluePilotDev/bluepilot/blob/bp-dev/docs/contributing/syncs.md, BluePilotDev/bluepilot#699). Fast-forwards `master` to sunnypilot/opendbc `master` and keeps one sync PR open from it into
 # `bp-opendbc`. A conflict waits for a maintainer, who pushes a resolve to `sync/resolve-bp-opendbc` and opens a resolve PR:
 # the job never builds, rebuilds or merges that branch, and merges nothing while it exists. The job merges the sync PR (a merge
 # commit) on green unless the review's first line is "Do not merge", or the review is missing and files both sides changed.
@@ -49,9 +49,10 @@ env:
 
 jobs:
   sync:
-    # a cheap first gate for comments and opened PRs; bp_sync.py checks the exact text, the commenter and the PR
+    # a cheap first gate for comments and opened PRs; bp_sync.py checks the exact text, the commenter and the PR. Forks skip it
     if: >-
-      github.repository == 'ford-op/opendbc' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      github.repository == 'BluePilotDev/opendbc' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'issue_comment' && github.event.issue.pull_request && contains(github.event.comment.body, '@bluepilot-sync review')) ||
       (github.event_name == 'pull_request_target' &&
       (github.event.pull_request.head.ref == 'sync/resolve-bp-opendbc' || github.event.pull_request.head.ref == 'sync/resolve-bp-full')))
