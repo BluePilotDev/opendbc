@@ -17,7 +17,12 @@ def cs(mph, gas=False, brake=False):
   return NS(out=NS(vEgo=mph * MPH, gasPressed=gas, brakePressed=brake))
 
 
-ACTIVE = NS(longActive=True)
+def active(demand):
+  """CarControl with openpilot longitudinal active and the planner's demand."""
+  return NS(longActive=True, actuators=NS(accel=demand))
+
+
+ONSET = 0.07  # the car controller's brake onset limit per ACC frame (3.5 m/s^3 at 50 Hz), against the last sent
 
 
 class TestLongitudinalExt(unittest.TestCase):
@@ -26,7 +31,15 @@ class TestLongitudinalExt(unittest.TestCase):
 
   def run_at(self, mph, op_accel, op_gas, lead=None, pitch=0.0, frames=1, **params):
     for _ in range(frames):
-      out = self.ext.update(ACTIVE, cc_sp(lead, **params), cs(mph), op_accel, op_gas, pitch)
+      out = self.ext.update(active(op_accel), cc_sp(lead, **params), cs(mph), op_accel, op_gas, pitch)
+    return out
+
+  def drive(self, mph, demand, frames, lead=None, last=0.0):
+    """As the car controller calls it: the planner's demand, rate limited against the accel sent last frame."""
+    out = None
+    for _ in range(frames):
+      out = self.ext.update(active(demand), cc_sp(lead), cs(mph), max(demand, last - ONSET), CarControllerParams.INACTIVE_GAS, 0.0)
+      last = out[0]
     return out
 
   def test_below_50_mph_is_upstream_accel(self):
@@ -87,11 +100,114 @@ class TestLongitudinalExt(unittest.TestCase):
     accel, _, _, _ = self.run_at(55, -1.0, CarControllerParams.INACTIVE_GAS, lead)
     self.assertAlmostEqual(accel, -0.002)
 
-  def test_no_lead_holds_accel(self):
-    # BP7 behavior, ported as-is (#16 follow-up)
-    accel, _, brake, _ = self.run_at(55, -1.0, CarControllerParams.INACTIVE_GAS, frames=3)
+  def test_no_lead_coasts_a_gentle_slowdown(self):
+    # BP7 behavior: with no lead a slowdown within the coasting band is coasted, not braked
+    for op_accel in (-0.1, -0.3, -0.5):
+      with self.subTest(op_accel=op_accel):
+        self.ext = LongitudinalExt()
+        accel, _, brake, _ = self.run_at(55, op_accel, CarControllerParams.INACTIVE_GAS, frames=3)
+        self.assertEqual(accel, 0.0)
+        self.assertFalse(brake)
+
+  def test_no_lead_brakes_past_the_coasting_band(self):
+    # a red light, a curve or a lower limit with no lead above 50 mph, from steady cruising: the planner's braking goes
+    # through as the car controller rate limits it, up to the full request. BP7 held it at 0 (#16 follow-up)
+    for demand in (-0.6, -2.0, CarControllerParams.ACCEL_MIN):
+      with self.subTest(demand=demand):
+        self.ext = LongitudinalExt()
+        accel, _, brake, precharge = self.drive(55, demand, 100)
+        self.assertAlmostEqual(accel, demand)
+        self.assertTrue(brake and precharge)
+
+  def test_no_lead_braking_starts_at_the_car_controllers_onset(self):
+    out = [self.drive(55, -2.0, 1, last=a)[0] for a in (0.0, -0.07, -0.14)]
+    for got, want in zip(out, (-0.07, -0.14, -0.21), strict=True):
+      self.assertAlmostEqual(got, want)
+
+  def test_a_lead_lost_mid_brake_keeps_braking(self):
+    close = dict(dRel=10.0, vRel=-5.0, vLead=45.0)   # time to collision 2 s: no onset ramp
+    accel, _, _, _ = self.drive(55, -2.0, 100, close)
+    self.assertAlmostEqual(accel, -2.0)
+    accel, _, brake, _ = self.drive(55, -2.0, 10, None, last=accel)
+    self.assertAlmostEqual(accel, -2.0)
+    self.assertTrue(brake)
+
+  def test_no_lead_gentle_slowdown_stays_coasting_through_the_car_controller(self):
+    accel, _, brake, _ = self.drive(55, -0.4, 100)
     self.assertEqual(accel, 0.0)
     self.assertFalse(brake)
+
+  def test_no_lead_braking_eases_off_with_the_planner_not_at_the_band(self):
+    # review round 2: a demand wavering at the band edge, once braking, keeps braking and follows the planner; the
+    # brakes release only when its request is back above the brake release
+    accel, _, brake, _ = self.drive(55, -0.501, 60)
+    self.assertTrue(brake)
+    for demand in (-0.499, -0.502, -0.498, -0.3):
+      accel, _, _, precharge = self.drive(55, demand, 1, last=accel)
+      self.assertAlmostEqual(accel, demand)
+      self.assertTrue(precharge)
+    accel, _, brake, _ = self.drive(55, -0.04, 5, last=accel)
+    self.assertEqual(accel, 0.0)
+    self.assertFalse(brake)
+
+  def test_no_lead_braking_bits_hold_while_easing_off(self):
+    # review round 3: easing off through -0.14 and -0.12 the bits stay on until the request is back above -0.06
+    accel, _, brake, _ = self.drive(55, -1.0, 60)
+    self.assertTrue(brake)
+    for demand in (-0.141, -0.139, -0.141, -0.119, -0.121, -0.07):
+      accel, _, brake, precharge = self.drive(55, demand, 1, last=accel)
+      self.assertTrue(brake and precharge, demand)
+    accel, _, brake, precharge = self.drive(55, -0.05, 1, last=accel)
+    self.assertFalse(brake or precharge)
+
+  def test_the_bypass_ends_no_lead_braking(self):
+    # review round 3: braking history does not carry across the bypass into an unrelated gentle slowdown
+    self.drive(55, -1.0, 60)
+    for _ in range(5):
+      self.ext.update(active(-0.3), cc_sp(None, disable_BP_long_UI=b"1"), cs(55), -0.3, CarControllerParams.INACTIVE_GAS, 0.0)
+    accel, _, brake, _ = self.drive(55, -0.3, 5, last=-0.3)
+    self.assertEqual(accel, 0.0)
+    self.assertFalse(brake)
+
+  def test_an_inactive_frame_never_arms_no_lead_braking(self):
+    # review round 4: a firm demand on a frame with longitudinal inactive, then an engage into a gentle slowdown: coast
+    self.ext.update(NS(longActive=False, actuators=NS(accel=-1.0)), cc_sp(None), cs(55), -1.0, CarControllerParams.INACTIVE_GAS, 0.0)
+    accel, _, brake, precharge = self.drive(55, -0.3, 5, last=0.0)
+    self.assertEqual(accel, 0.0)
+    self.assertFalse(brake or precharge)
+
+  def test_no_lead_braking_from_acceleration_never_asks_above_zero(self):
+    # review (Gemini): braking starts while the car controller's last request was positive (crossing 50 mph while
+    # accelerating, lifting off the gas); the brake request stays at or under 0, and a distant lead then ramps from 0
+    accel, _, brake, _ = self.drive(55, -1.0, 1, last=1.5)
+    self.assertEqual(accel, 0.0)
+    self.assertFalse(brake)
+    far = dict(dRel=80.0, vRel=-2.0, vLead=22.0)
+    accel, _, _, _ = self.drive(55, -1.0, 3, far, last=accel)
+    self.assertAlmostEqual(accel, -0.006)
+
+  def test_no_lead_braking_bits_start_cleared(self):
+    # review (Gemini): a brake latch left set by earlier braking behind a lead does not carry into no-lead braking
+    close = dict(dRel=15.0, vRel=-3.0, vLead=20.0)
+    self.drive(55, -0.5, 20, close)
+    accel, _, brake, _ = self.drive(55, -0.3, 250)
+    self.assertFalse(brake)
+    accel, _, brake, precharge = self.drive(55, -0.51, 1, last=accel)
+    accel, _, brake, precharge = self.drive(55, -0.07, 1, last=accel)
+    self.assertFalse(brake or precharge)
+
+  def test_the_bypass_clears_the_no_lead_brake_bits(self):
+    # review round 6 (Codex): bits latched during no-lead braking do not survive the bypass
+    accel, _, brake, _ = self.drive(55, -1.0, 60)
+    self.assertTrue(brake)
+    self.ext.update(active(-1.0), cc_sp(None, disable_BP_long_UI=b"1"), cs(55), -1.0, CarControllerParams.INACTIVE_GAS, 0.0)
+    accel, _, brake, precharge = self.drive(55, -0.6, 1, last=-0.05)
+    self.assertFalse(brake or precharge)
+
+  def test_a_lead_still_ramps_braking_in(self):
+    lead = dict(dRel=60.0, vRel=-1.0, vLead=24.0)
+    accel, _, _, _ = self.run_at(55, -1.0, CarControllerParams.INACTIVE_GAS, lead, frames=3)
+    self.assertAlmostEqual(accel, -0.006)
 
   def test_disabled_is_upstream_accel(self):
     lead = dict(dRel=30.0, vRel=-2.0, vLead=28.0)
