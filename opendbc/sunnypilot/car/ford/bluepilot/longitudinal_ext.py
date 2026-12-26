@@ -30,6 +30,12 @@ BPX_LONG_PARAMS = {
 MAX_URBAN_SPEED_MPH = 45.0
 FOLLOWING_ACCEL_ROC = 0.002  # max accel change per step in following mode
 
+# The brake-onset limit lets the car coast up to a slower lead. It's skipped when coasting can't stop the closing in
+# time: matching the lead's speed before the gap falls to MIN_GAP_DIST + MIN_GAP_TIME would take more than COAST_DECEL.
+COAST_DECEL = -0.4  # m/s^2
+MIN_GAP_DIST = 4.0  # m
+MIN_GAP_TIME = 0.8  # s
+
 # brake and pre-charge hysteresis, m/s^2
 BRAKE_ACTUATE_TARGET = -0.14
 BRAKE_ACTUATE_RELEASE = -0.06
@@ -56,6 +62,13 @@ REGEN_CAL_KNEE = 0.3
 REGEN_CAL_SLOPE = 1.5
 REGEN_LIMIT_MARGIN = 0.95  # share of the pack's charge-power limit regen is assumed to use
 FRICTION_BACKUP_MIN_REQUEST = 0.3  # m/s^2: the failing-regen backup needs at least this much brake request
+
+
+def required_decel(d_rel, v_rel, v_lead, a_lead):
+  """Accel that brings the closing speed to zero at the minimum gap, if the lead keeps its current accel."""
+  room = max(d_rel - (MIN_GAP_DIST + MIN_GAP_TIME * max(v_lead, 0.)), 0.5)
+  closing = -v_rel
+  return a_lead - closing * abs(closing) / (2 * room)
 
 
 def regen_request(decel):
@@ -221,9 +234,12 @@ class LongitudinalExt:
       bp_gas = float(np.clip(op_gas, min_gas, max_gas))
       bp_accel = float(np.clip(op_accel, min_accel, max_accel))
 
-      # dampen the initial brake hit unless a collision is close
-      if ttc_sec > 8.0 and lead_time_sec > 0.5:
-        bp_accel = float(np.clip(bp_accel, self.bp_accel_last - FOLLOWING_ACCEL_ROC, 999))
+      # dampen the initial brake hit unless a collision is close or coasting can't match the lead's speed in time;
+      # the ramp starts at 0 at most, so a wound-up positive request doesn't delay braking
+      coast_too_slow = (lead is not None and lead.dRel > 0 and
+                        required_decel(float(lead.dRel), v_rel, v_lead, float(lead.aLeadK)) < COAST_DECEL)
+      if ttc_sec > 8.0 and lead_time_sec > 0.5 and not coast_too_slow:
+        bp_accel = float(np.clip(bp_accel, min(self.bp_accel_last, 0.0) - FOLLOWING_ACCEL_ROC, 999))
 
       bp_brake_actuate = bp_accel < BRAKE_ACTUATE_TARGET
       bp_precharge_actuate = bp_accel < PRECHARGE_ACTUATE_TARGET
