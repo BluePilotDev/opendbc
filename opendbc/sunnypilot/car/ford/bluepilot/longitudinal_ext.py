@@ -23,9 +23,20 @@ from opendbc.sunnypilot.car.ford.bluepilot.values_bp import (FORD_REGEN_MASS_DEF
 # setting: BP7's default when the host doesn't publish it
 BPX_LONG_PARAMS = {
   "disable_BP_long_UI": False,
+  "ford_firmware_long": False,
   "disable_downhill_comp_UI": False,
   "BPLongRegenBlend": False,
 }
+
+# Coast Downhills (BluePilot's openpilot side, bluepilot/selfdrive/controls/coast_downhills.py): published every frame,
+# true while openpilot coasts a descent with its command held at 0 m/s^2. Not a saved setting: false when not published
+COAST_DOWNHILLS_ACTIVE = "coast_downhills_active"
+COAST_DOWNHILLS_DEFAULT = {COAST_DOWNHILLS_ACTIVE: False}  # not published (an older host, or not coasting): not coasting
+
+
+def coasting(CC_SP) -> bool:
+  """True while openpilot's Coast Downhills is coasting a descent this frame (published by the host)."""
+  return published_bool(CC_SP, COAST_DOWNHILLS_ACTIVE, COAST_DOWNHILLS_DEFAULT)
 
 MAX_URBAN_SPEED_MPH = 45.0
 FOLLOWING_ACCEL_ROC = 0.002  # max accel change per step in following mode
@@ -172,12 +183,16 @@ class LongitudinalExt:
     if published_bool(CC_SP, "disable_downhill_comp_UI", BPX_LONG_PARAMS) and accel_due_to_pitch < 0:
       accel_due_to_pitch = 0.
 
-    accel_pitch_compensated = op_accel + accel_due_to_pitch
-    op_brake_actuate = self.op_brake_actuate_last
-    if accel_pitch_compensated > BRAKE_ACTUATE_RELEASE or not CC.longActive:
+    is_coasting = coasting(CC_SP) and op_accel >= 0.0
+    if is_coasting:
       op_brake_actuate = False
-    elif accel_pitch_compensated < BRAKE_ACTUATE_TARGET:
-      op_brake_actuate = True
+    else:
+      accel_pitch_compensated = op_accel + accel_due_to_pitch
+      op_brake_actuate = self.op_brake_actuate_last
+      if accel_pitch_compensated > BRAKE_ACTUATE_RELEASE or not CC.longActive:
+        op_brake_actuate = False
+      elif accel_pitch_compensated < BRAKE_ACTUATE_TARGET:
+        op_brake_actuate = True
 
     # speed deadband: engage above 50 mph, disallow below 45 mph
     v_ego_mph = CS.out.vEgo * 2.23694
@@ -212,7 +227,10 @@ class LongitudinalExt:
           if lead_time_sec < 1.5:
             min_gas = max_gas = 0.0
         elif v_rel <= 0.1:  # pacing: capped gas
-          min_gas, max_gas = 0.0, 0.2 + accel_due_to_pitch
+          # 0.2 m/s^2 plus the slope, held at the floor of 0: on a downhill steeper than about 2 % 0.2 + slope goes
+          # below 0, and the clip below would then send that negative cap as the gas request
+          min_gas = 0.0
+          max_gas = max(min_gas, 0.2 + accel_due_to_pitch)
       else:
         # BP7 behavior, kept for the port: with no lead, accel is held at 0 (no braking) while BP
         # longitudinal applies (#16 follow-up)
@@ -237,12 +255,15 @@ class LongitudinalExt:
 
     gas_floor = MIN_GAS
     self.accel_pred = INACTIVE_GAS
-    if regen_active:
+    if regen_active and not is_coasting:
       gas, brake_actuate, gas_floor = self._regen(CS, accel, gas, accel_due_to_pitch)
       precharge_actuate = brake_actuate
       self.accel_pred = gas
     else:
       self.regen_brake_on = False
+
+    if is_coasting:
+      brake_actuate = precharge_actuate = False
 
     # no brake and gas at the same time
     if brake_actuate:
