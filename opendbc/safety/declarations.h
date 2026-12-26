@@ -365,6 +365,7 @@ typedef struct {
   uint32_t heartbeat_engaged_mads_mismatches;  // count of mismatches between heartbeat_engaged_mads and controls_allowed_lateral
 
   // BluePilot: the camera's Lane_Assist_Data1 hold, see modes/ford.h ford_fwd_hook
+  bool ford_acc_off_sent;        // BluePilot: camera cancel in the current HS2 cruise cycle
   bool ford_lc_held;             // openpilot asked to steer, or the module reported 2 or 3, since its last idle report
   uint8_t ford_lka_hold_frames;  // camera frames still held after openpilot's own frame or an active request
 

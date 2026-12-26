@@ -34,7 +34,10 @@ def apply_ford_ext_params(ret: structs.CarParams, alpha_long: bool, fingerprint)
   ret.alphaLongitudinalAvailable = not tron
   ret.openpilotLongitudinalControl = bool(alpha_long) and not tron
 
+  from opendbc.sunnypilot.car.ford.bluepilot.mads_main_off import FORD_SAFETY_BP_HS2, HS2_SCCM_CARS
   safety = ret.safetyConfigs[-1]
+  if tron and safety.safetyParam & FordSafetyFlags.TRON and ret.carFingerprint in HS2_SCCM_CARS:
+    safety.safetyParam |= FORD_SAFETY_BP_HS2
   if ret.openpilotLongitudinalControl:
     safety.safetyParam |= FordSafetyFlags.LONG_CONTROL.value
   else:
