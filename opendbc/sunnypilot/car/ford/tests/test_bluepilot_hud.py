@@ -95,6 +95,16 @@ class TestHudExt(unittest.TestCase):
     self.assertEqual((acc["FcwVisblWarn_B_Rq"], acc["FcwAudioWarn_B_Rq"]), (1, 1))
     self.assertEqual((acc["TjaWarn_D_Rq"], acc["TjaMsgTxt_D_Dsply"]), (0, 0))
 
+  def test_checksum_matches_the_warning_sent(self):
+    # (counter, checksum, warning) as an F-150's camera sent them
+    for cnt, cs, warn in ((0, 255, 0), (15, 240, 0), (0, 252, 3), (15, 237, 3), (3, 245, 7)):
+      camera = stock("ACCDATA_3", HaDsply_No_Cnt=cnt, HaDsply_No_Cs=cs, TjaWarn_D_Rq=warn)
+      for lat, sent_warn, sent_cs in ((True, 0, 255 - cnt), (False, warn, cs)):
+        with self.subTest(cnt=cnt, warn=warn, lat=lat):
+          self.make()
+          acc = self.acc_ui(lat=lat, acc_stock=camera)
+          self.assertEqual((acc["TjaWarn_D_Rq"], acc["HaDsply_No_Cnt"], acc["HaDsply_No_Cs"]), (sent_warn, cnt, sent_cs))
+
   def test_lkas_ui_rate(self):
     self.make()
     sent = [f for f in range(301) if LKAS_UI in self.step(f)]
