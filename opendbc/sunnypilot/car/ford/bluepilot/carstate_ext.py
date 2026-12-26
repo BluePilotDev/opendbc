@@ -138,7 +138,7 @@ class CarStateExt:
       ret.vEgoCluster = ret.vEgoRaw * cluster["DISPLAY_SPEED_SCALING"] / 100 + cluster["DISPLAY_SPEED_OFFSET"] * CV.KPH_TO_MS
     ret_sp.speedLimit = self.traffic_sign_speed_limit(cp_cam)
     self.update_buttons(ret, cp)
-    self.car_state_bp = self.hybrid_and_brake_lights(cp, cp_cam)
+    self.car_state_bp = self.hybrid_and_brake_lights(cp)
     self.car_state_bp["parkAid"] = self.park_aid(cp_cam)
     if self.CP.flags & FORD_FLAG_BP_CHARGING_DATA:
       self.regen_power_limit_kw = cp.vl["Battery_Traction_5_FD1"]["BattTrac2_Pw_ChrgInst"] / 1000.0
@@ -217,7 +217,7 @@ class CarStateExt:
     speed_factor = CV.MPH_TO_MS if v_limit_unit == 2 else CV.KPH_TO_MS if v_limit_unit == 1 else 0
     return v_limit * speed_factor if v_limit not in (0, 255) else 0
 
-  def hybrid_and_brake_lights(self, cp, cp_cam) -> dict:
+  def hybrid_and_brake_lights(self, cp) -> dict:
     """The fields of cereal's CarStateBP."""
     drive = dict(dataAvailable=False, throttleDemandPercent=0.0, throttleThresholdPercent=0.0, powerFlowMode="",
                  powerFlowModeValue=0, engineOnReason="", engineOnReasonValue=0)
@@ -225,12 +225,10 @@ class CarStateExt:
                    socMinPerc=0.0, socMaxPerc=0.0, socActual=0.0,
                    packTempC=0.0, coolantTempC=0.0, thermalDataAvailable=False)
 
-    # brake lights: the body control module's lamp status
+    # Keep the BCM lamp status. Under openpilot longitudinal the camera's ACC request is blocked.
     lights_on = bool(cp.vl["BCM_Lamp_Stat_FD1"]["StopLghtOn_B_Stat"])
-    # openpilot longitudinal braking also lights them
     if self.CP.openpilotLongitudinalControl:
-      acc = cp_cam.vl["ACCDATA"]
-      lights_on = lights_on or acc["AccBrkPrchg_B_Rq"] == 1 or acc["AccBrkDecel_B_Rq"] == 1
+      lights_on = lights_on or cp.vl["DesiredTorqBrk"]["AccBrkActv_B_Actl"] == 1
     lights = dict(dataAvailable=True, brakeLightsOn=lights_on)
 
     if self.CP.flags & FORD_FLAG_BP_HEV_CLUSTER_DATA:
