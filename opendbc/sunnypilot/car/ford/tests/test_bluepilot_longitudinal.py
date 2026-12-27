@@ -77,6 +77,18 @@ class TestLongitudinalExt(unittest.TestCase):
     _, gas, _, _ = self.run_at(55, 1.0, 1.0, lead)
     self.assertAlmostEqual(gas, 0.2)
 
+  def test_pacing_downhill_gas_not_below_zero(self):
+    # a 5 % downhill (-0.5 m/s^2 from the slope) takes the pacing cap 0.2 + slope below the floor of 0
+    lead = dict(dRel=50.0, vRel=0.0, vLead=25.0)
+    _, gas, brake, _ = self.run_at(55, 0.3, 0.3, lead, pitch=-0.5)
+    self.assertFalse(brake)
+    self.assertEqual(gas, 0.0)
+
+  def test_pacing_uphill_cap_rises(self):
+    lead = dict(dRel=50.0, vRel=0.0, vLead=25.0)
+    _, gas, _, _ = self.run_at(55, 1.0, 1.0, lead, pitch=0.5)
+    self.assertAlmostEqual(gas, 0.7)
+
   def test_slow_lead_is_upstream(self):
     lead = dict(dRel=50.0, vRel=0.0, vLead=15.0)  # lead under 40 mph
     _, gas, _, _ = self.run_at(55, 1.0, 1.0, lead)
