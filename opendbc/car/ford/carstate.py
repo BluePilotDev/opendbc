@@ -53,6 +53,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # Lane_Assist_Data1 (sunnypilot/car/ford/bluepilot/lka_ext.py): 0x3CC on CAN FD, 0x417 where the module sends it
     # there (held and aged out as the limit status); None until known and on every other car
     self.pscm_lc_state = None
+    # BluePilot (bp-full): the module's limit status (LatCtlLim_D_Stat's values) for classic angle mode:
+    # 0x3CC on CAN FD, 0x417 where the module sends it there (0 until known, after age-out, and on every other car)
+    self.lat_ctl_lim_stat = 0
     self.limit_status_0x417 = not CP.flags & FordFlags.CANFD and limit_status_on_0x417(CP)
     self._limit_417_ts, self._limit_417_age = 0, PSCM_LIMIT_417_MAX_AGE_FRAMES
     # BluePilot: with firmware control selected at car start (startup bit 6), the yaw rate the band on its rows without
@@ -134,8 +137,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       self.pscm_limit = int(cp.vl["TrailerAid_Data2"]["LatCtlLim_D_Stat_417"]) \
         if ts_417 != 0 and self._limit_417_age < PSCM_LIMIT_417_MAX_AGE_FRAMES else None
       self.pscm_lc_state = int(cp.vl["TrailerAid_Data2"]["LatCtlSte_D_Stat_417"]) if self.pscm_limit is not None else None  # bp-full
+      self.lat_ctl_lim_stat = self.pscm_limit if self.pscm_limit is not None else 0  # BluePilot (bp-full)
     elif self.CP.flags & FordFlags.CANFD:
       self.pscm_lc_state = int(cp.vl["Lane_Assist_Data3_FD1"]["LatCtlSte_D_Stat"])  # BluePilot (bp-full)
+      self.lat_ctl_lim_stat = int(cp.vl["Lane_Assist_Data3_FD1"]["LatCtlLim_D_Stat"])  # BluePilot (bp-full)
 
     # cruise state
     is_metric = cp.vl["INSTRUMENT_PANEL"]["METRIC_UNITS"] == 1 if not self.CP.flags & FordFlags.CANFD else self.bp.canfd_is_metric(cp_cam)  # BluePilot
