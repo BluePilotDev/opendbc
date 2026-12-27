@@ -33,6 +33,7 @@ OFF = 0
 READY = 4
 PENDING = {LEFT: 5, RIGHT: 6}
 CHANGING = {LEFT: 7, RIGHT: 8}
+NUDGE_ICON_MIN = 0.05           # m
 CLEAR_FRAMES = 5                # 100 Hz frames of 0 after a change, as stock
 
 
@@ -82,6 +83,10 @@ class LaneChangeUi:
       # invalid inputs read as no lane change: hold what the cluster shows until they are valid again
       state = self.display(li.laneChangeState, li.laneChangeDirection, CS.out.vEgo) if li.valid else self.last_state
       values = {**stock, "LaneChgStat_D_Dsply": state, "LaneChgStat2_D_Dsply": state}
+      # in-lane nudge, left-positive
+      nudge = getattr(li, "inLaneNudge", 0.0) if li.valid else 0.0  # field may be absent on an older cereal
+      if abs(nudge) > NUDGE_ICON_MIN:
+        values["InLaneShiftLeft_B_Dsply"], values["InLaneShiftRight_B_Dsply"] = (1, 0) if nudge > 0 else (0, 1)
     else:
       self.last_state = OFF
       self.clear_frames = 0
