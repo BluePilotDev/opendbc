@@ -2,14 +2,18 @@
 import unittest
 from types import SimpleNamespace as NS
 
-from opendbc.car.ford.values import CarControllerParams
+from opendbc.can import CANPacker, CANParser
+from opendbc.car import Bus, gen_empty_fingerprint, structs
+from opendbc.car.ford.fordcan import CanBus
+from opendbc.car.ford.interface import CarInterface
+from opendbc.car.ford.values import CAR, DBC, CarControllerParams
 from opendbc.sunnypilot.car.ford.bluepilot.longitudinal_ext import LongitudinalExt
 
 MPH = 0.44704
 
 
 def cc_sp(lead=None, **params):
-  lead_ns = NS(**{"status": lead is not None, "dRel": 0.0, "vRel": 0.0, "vLead": 0.0, **(lead or {})})
+  lead_ns = NS(**{"status": lead is not None, "dRel": 0.0, "vRel": 0.0, "vLead": 0.0, "aLeadK": 0.0, **(lead or {})})
   return NS(leadOne=lead_ns, params=[NS(key=k, value=v) for k, v in params.items()])
 
 
@@ -90,6 +94,18 @@ class TestLongitudinalExt(unittest.TestCase):
     _, gas, _, _ = self.run_at(55, 1.0, 1.0, lead)
     self.assertAlmostEqual(gas, 0.2)
 
+  def test_pacing_downhill_gas_not_below_zero(self):
+    # a 5 % downhill (-0.5 m/s^2 from the slope) takes the pacing cap 0.2 + slope below the floor of 0
+    lead = dict(dRel=50.0, vRel=0.0, vLead=25.0)
+    _, gas, brake, _ = self.run_at(55, 0.3, 0.3, lead, pitch=-0.5)
+    self.assertFalse(brake)
+    self.assertEqual(gas, 0.0)
+
+  def test_pacing_uphill_cap_rises(self):
+    lead = dict(dRel=50.0, vRel=0.0, vLead=25.0)
+    _, gas, _, _ = self.run_at(55, 1.0, 1.0, lead, pitch=0.5)
+    self.assertAlmostEqual(gas, 0.7)
+
   def test_slow_lead_is_upstream(self):
     lead = dict(dRel=50.0, vRel=0.0, vLead=15.0)  # lead under 40 mph
     _, gas, _, _ = self.run_at(55, 1.0, 1.0, lead)
@@ -98,6 +114,32 @@ class TestLongitudinalExt(unittest.TestCase):
   def test_braking_ramps_in(self):
     lead = dict(dRel=60.0, vRel=-1.0, vLead=24.0)  # far, slow closing: rate limit applies
     accel, _, _, _ = self.run_at(55, -1.0, CarControllerParams.INACTIVE_GAS, lead)
+    self.assertAlmostEqual(accel, -0.002)
+
+  def test_braking_ramp_starts_at_zero(self):
+    # a wound-up positive request doesn't delay the start of braking
+    lead = dict(dRel=60.0, vRel=-1.0, vLead=24.0)
+    self.run_at(55, 1.4, 1.4, lead)
+    accel, _, _, _ = self.run_at(55, -1.0, CarControllerParams.INACTIVE_GAS, lead)
+    self.assertAlmostEqual(accel, -0.002)
+
+  def test_fast_closing_skips_ramp(self):
+    # 55 mph, 30 m behind a lead 3 m/s slower: matching its speed by the 0.8 s gap takes about -0.5 m/s^2
+    lead = dict(dRel=30.0, vRel=-3.0, vLead=21.6)
+    accel, _, brake, _ = self.run_at(55, -1.0, CarControllerParams.INACTIVE_GAS, lead)
+    self.assertEqual(accel, -1.0)
+    self.assertTrue(brake)
+
+  def test_braking_lead_skips_ramp(self):
+    # pacing a lead that brakes at -0.6 m/s^2: coasting can't keep up
+    lead = dict(dRel=35.0, vRel=0.0, vLead=24.6, aLeadK=-0.6)
+    accel, _, _, _ = self.run_at(55, -0.8, CarControllerParams.INACTIVE_GAS, lead)
+    self.assertEqual(accel, -0.8)
+
+  def test_slow_closing_keeps_ramp(self):
+    # a lead 1 m/s slower, 35 m ahead: coasting is enough, the ramp stays
+    lead = dict(dRel=35.0, vRel=-1.0, vLead=23.6, aLeadK=-0.1)
+    accel, _, _, _ = self.run_at(55, -0.5, CarControllerParams.INACTIVE_GAS, lead)
     self.assertAlmostEqual(accel, -0.002)
 
   def test_no_lead_coasts_a_gentle_slowdown(self):
@@ -226,6 +268,51 @@ class TestLongitudinalExt(unittest.TestCase):
     _, gas, brake, _ = self.run_at(40, -1.0, 0.4)
     self.assertTrue(brake)
     self.assertEqual(gas, CarControllerParams.INACTIVE_GAS)
+
+
+class TestCameraAebTorqueCut(unittest.TestCase):
+  """Under openpilot longitudinal the camera's ACCDATA never reaches the car: the camera's AEB engine-torque cut
+  (CmbbEngTqMn_B_Rq) is copied into openpilot's ACCDATA, as the camera's AEB brake request (ACCDATA_2) reaches the ABS."""
+  CARS = (CAR.FORD_F_150_MK14, CAR.FORD_EXPLORER_MK6, CAR.FORD_MAVERICK_MK1)
+
+  def _sent_bits(self, car, camera_bits):
+    """openpilot's CmbbEngTqMn_B_Rq in each ACCDATA it sends while the camera sends each of camera_bits for 0.1 s."""
+    fingerprint = gen_empty_fingerprint()
+    fingerprint[0][0x5A] = 8  # Gear_Shift_by_Wire_FD1: an automatic
+    CP = CarInterface.get_params(car, fingerprint, [], True, False, False)
+    self.assertTrue(CP.openpilotLongitudinalControl)
+    CI = CarInterface(CP, structs.CarParamsSP())
+    packer = CANPacker(DBC[car][Bus.pt])
+    can = CanBus(CP)
+    CC = structs.CarControl(enabled=True, longActive=True).as_reader()
+    sent, frame = [], 0
+    for bit in camera_bits:
+      for _ in range(10):
+        frame += 1
+        t = frame * 10_000_000
+        msgs = [] if bit is None else [packer.make_can_msg("ACCDATA", can.camera, {"CmbbEngTqMn_B_Rq": bit})]
+        CI.update([(t, msgs)])
+        _, sends = CI.apply(CC, structs.CarControlSP(), t)
+        for addr, dat, bus in sends:
+          if addr == 0x186 and bus == can.main:
+            parser = CANParser(DBC[car][Bus.pt], [("ACCDATA", float('nan'))], can.main)
+            parser.update([(t, [(addr, dat, bus)])])
+            sent.append((bit, parser.vl["ACCDATA"]["CmbbEngTqMn_B_Rq"]))
+    return sent
+
+  def test_stale_cut_expires_and_recovers(self):
+    # Ten missing 50 Hz messages. The last fresh request was at 0.20 s.
+    sent = self._sent_bits(CAR.FORD_F_150_MK14, (0, 1, None, None, None, 1))
+    self.assertEqual([out for _, out in sent[10:]], [1] * 10 + [0] * 5 + [1] * 5)
+
+  def test_passed_on(self):
+    for car in self.CARS:
+      with self.subTest(car=str(car)):
+        # the first 0.1 s registers the camera's message; after it, each ACCDATA carries the camera's bit
+        sent = self._sent_bits(car, (0, 0, 1, 1, 0))[5:]  # 5 ACCDATA a 0.1 s
+        self.assertTrue(any(bit for bit, _ in sent))
+        for bit, out in sent:
+          self.assertEqual(out, bit)
 
 
 if __name__ == '__main__':
