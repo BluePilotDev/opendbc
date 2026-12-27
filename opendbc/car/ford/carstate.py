@@ -103,6 +103,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.espDisabled = cp.vl["Cluster_Info1_FD1"]["DrvSlipCtlMde_D_Rq"] != 0  # 0 is default mode
     # the PSCM stops lane assist (LaActAvail_D_Actl -> 0) when ABS is active
     ret.espActive = bool(cp.vl["DesiredTorqBrk"]["AbsActv_B_Actl"])
+    # BluePilot: or stability-control braking (StabCtlBrkActv_B_Actl, same frame, byte 2 bit 7). The steering module ramps
+    # lane centering out on either flag and reports Unavailable until both clear, so openpilot steps back with it. Read
+    # in the 2021-26 F-150, Mach-E, Escape and Bronco Sport steering modules' firmware
+    ret.espActive = ret.espActive or bool(cp.vl["DesiredTorqBrk"]["StabCtlBrkActv_B_Actl"])
 
     if self.CP.flags & FordFlags.CANFD:
       # this signal is always 0 on non-CAN FD cars
