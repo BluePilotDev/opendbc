@@ -382,7 +382,6 @@ class TestSettledSpeedLimit(unittest.TestCase):
     self.assertEqual(set(self._camera(30, self.CHANGED, 4)), {45})   # 7 frames marked changed: 6 s, not more
     self.assertEqual(self._camera(30, self.CHANGED), [30])
 
-
   def test_unreadable_values_that_differ_are_not_one_run(self):
     # two values with no unit both read as no limit; taking turns, neither is shown for more than a frame, so
     # together they must not clear a limit the camera stood behind
