@@ -10,19 +10,33 @@ from opendbc.car.can_definitions import CanData
 from opendbc.car.ford.carstate import CarState
 from opendbc.car.ford.interface import CarInterface
 from opendbc.car.ford.values import CAR, DBC
+from opendbc.car.structs import CarParamsSP
+from opendbc.sunnypilot.car.ford.bluepilot.interfaces_ext import apply_ford_ext_params_sp
 from opendbc.bluepilot_lateral.core.values_ext import FordSafetyFlagsSP
 from opendbc.sunnypilot.car.interfaces import setup_interfaces
 
 BIT = FordSafetyFlagsSP.COMPENSATED_YAW
 CARS = (CAR.FORD_F_150_MK14, CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_F_150_MK14_5)
+TRON = CAR.FORD_F_150_MK14_5  # a 16-byte platform: its 0x077 is 16 bytes, as the panda's 16-byte receive list has it
 
 
-def fingerprint(bus: int | None):
-  """An empty fingerprint with 0x077 on this bus (None: nowhere)."""
+def fingerprint(bus: int | None, length: int = 8, **others: int):
+  """An empty fingerprint with 0x077 on this bus at this length (None: nowhere); others: bus number (b4=...) -> one
+  frame of other traffic there."""
   fp = gen_empty_fingerprint()
   if bus is not None:
-    fp[bus][0x77] = 8
+    fp[bus][0x77] = length
+  for name in others:
+    fp[int(name[1:])][0x415] = others[name]
   return fp
+
+
+def bit_set(car, fp) -> bool:
+  """Whether car start's _get_params_sp step sets the bit for this fingerprint."""
+  CP = CarInterface.get_non_essential_params(car)
+  CP_SP = CarParamsSP()
+  apply_ford_ext_params_sp(CP_SP, CP, fp)
+  return bool(CP_SP.safetyParam & BIT)
 
 
 def car_start(car, fp, params=None):
@@ -37,11 +51,27 @@ def car_start(car, fp, params=None):
 class TestDetection(unittest.TestCase):
   def test_the_bit_is_set_when_the_fingerprint_has_0x077_on_the_main_bus(self):
     for car in CARS:
+      length = 16 if car == TRON else 8
       for bus, expected in ((0, True), (None, False), (2, False)):
         with self.subTest(car=str(car), bus=bus):
-          _, CP_SP = car_start(car, fingerprint(bus))
+          _, CP_SP = car_start(car, fingerprint(bus, length))
           self.assertTrue(CP_SP.safetyParam & FordSafetyFlagsSP.BP_LATERAL)
           self.assertEqual(bool(CP_SP.safetyParam & BIT), expected)
+
+  def test_only_at_the_length_the_pandas_receive_check_takes(self):
+    """8 bytes, or 16 on a 16-byte (TRON) platform: a 0x077 the panda's receive check would refuse sets no bit"""
+    for car, length, expected in ((CAR.FORD_F_150_MK14, 8, True), (CAR.FORD_F_150_MK14, 16, False), (CAR.FORD_F_150_MK14, 6, False),
+                                  (TRON, 16, True), (TRON, 8, False)):
+      with self.subTest(car=str(car), length=length):
+        self.assertEqual(bit_set(car, fingerprint(0, length)), expected)
+
+  def test_a_fingerprint_without_the_main_bus_sets_no_bit(self):
+    self.assertFalse(bit_set(CAR.FORD_F_150_MK14, {2: {0x77: 8}}))
+
+  def test_an_external_panda_reads_its_own_main_bus(self):
+    """Behind an external panda the car's main bus is 4: 0x077 there sets the bit; 0x077 on bus 0 only does not"""
+    self.assertTrue(bit_set(CAR.FORD_F_150_MK14, fingerprint(4)))
+    self.assertFalse(bit_set(CAR.FORD_F_150_MK14, fingerprint(0, b4=8)))
 
 
 class TestCarState(unittest.TestCase):

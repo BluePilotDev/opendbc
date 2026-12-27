@@ -12,11 +12,13 @@ Called at the end of CarInterface._get_params() in opendbc/car/ford/interface.py
 """
 from opendbc.bluepilot_lateral.core.strategy import status_on_0x417
 from opendbc.bluepilot_lateral.core.values_ext import FordSafetyFlagsSP
-from opendbc.car import structs
+from opendbc.can.dbc import DBC as DBCFile
+from opendbc.car import Bus, structs
 from opendbc.car.ford.fordcan import CanBus
-from opendbc.car.ford.values import FordFlags, FordSafetyFlags
+from opendbc.car.ford.values import DBC, FordFlags, FordSafetyFlags
 from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import (FORD_FLAG_BP_CHARGING_DATA, FORD_FLAG_BP_HEV_BATTERY_DATA,
                                                                 FORD_FLAG_BP_HEV_CLUSTER_DATA)
+from opendbc.sunnypilot.car.ford.bluepilot.radar_canfd import YAW_COMP_ADDR
 from opendbc.sunnypilot.car.ford.bluepilot.values_bp import FordSafetyFlagsBP
 
 # Safety param bit (ford.h): restrict a CAN Ford to the stock TX set (no ACCDATA), so the car's
@@ -74,13 +76,15 @@ def apply_status_417_safety_param(CP: structs.CarParams) -> None:
     safety.safetyParam &= ~FORD_SAFETY_BP_STATUS_417
 
 
-def apply_ford_ext_params_sp(ret: structs.CarParamsSP, stock_cp: structs.CarParams, fingerprint) -> None:
+def apply_ford_ext_params_sp(ret: structs.CarParamsSP, stock_cp: structs.CarParams, fingerprint: dict[int, dict[int, int]]) -> None:
   """Called at the end of CarInterface._get_params_sp() in opendbc/car/ford/interface.py."""
   # ICBM: sunnypilot/car/ford/bluepilot/icbm.py. Not on the 16-byte platforms (FordFlags.TRON): their set-speed presses
   # have not been tried on those cars, and the only button presses sent there are upstream's
   ret.intelligentCruiseButtonManagementAvailable = not stock_cp.flags & FordFlags.TRON
   # the brake module's compensated yaw rate (0x077) on the main bus: BluePilot's own lateral measures on it, in the car
   # state and the panda, as firmware control does (startup bit 12, BluePilotDev/bluepilot-lateral#102). The library
-  # applies it only to classic without its pinion source (values_ext.measures_on_0x077, safety/ford.h ford_bp_init)
-  if 0x77 in fingerprint[CanBus(fingerprint=fingerprint).main]:
+  # applies it only to classic without its pinion source (values_ext.measures_on_0x077, safety/ford.h ford_bp_init). Only
+  # at the length the panda's receive check takes, the platform's DBC's (8 bytes; 16 on the 16-byte platforms)
+  length = DBCFile(DBC[stock_cp.carFingerprint][Bus.pt]).msgs[YAW_COMP_ADDR].size
+  if fingerprint.get(CanBus(fingerprint=fingerprint).main, {}).get(YAW_COMP_ADDR) == length:
     ret.safetyParam |= FordSafetyFlagsSP.COMPENSATED_YAW
