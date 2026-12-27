@@ -20,6 +20,7 @@
 #define FORD_LateralMotionControl2 0x3D6U   // TX by OP, alternate Lateral Control message
 #define FORD_IPMA_Data             0x3D8U   // TX by OP, IPMA and LKAS user interface
 #define FORD_Lane_Assist_Data3_FD1 0x3CCU   // RX from PSCM, its lane-centering status (CAN FD)
+#define FORD_Personality_Data_FD1  0x3E0U   // TX by OP on bus 2, menu request: adaptive cruise off to cancel, then back on
 #define FORD_TrailerAid_Data2      0x417U   // RX from PSCM, its lane-centering status (the 2020-24 Explorer's programs)
 #define FORD_LaneChange_Disp       0x4D6U   // BluePilot: TX by OP, CAN FD cluster lane-change display
 
@@ -227,10 +228,13 @@ static void ford_rx_hook(const CANPacket_t *msg) {
     safety.brake_pressed = ((msg->data[0] >> 4) & 0x3U) == 2U;
 
     // Signal: CcStat_D_Actl
-    uint8_t cruise_state = msg->data[1] & 0x07U;
-    bool cruise_engaged = (cruise_state == 4U) || (cruise_state == 5U);
-    pcm_cruise_check(cruise_engaged);
-    safety.acc_main_on = (cruise_state == 3U) || cruise_engaged;
+    uint8_t cruise_state = msg->data[1] & 0x07U;  // cruise state
+    bool cruise_engaged = (cruise_state == 4U) || (cruise_state == 5U);  // engaged = 4 or 5
+    if (cruise_engaged && !safety.cruise_engaged_prev) {  // new engagement edge: clear any prior 0x3E0 restore permission
+      safety.ford_acc_off_sent = false;
+    }
+    pcm_cruise_check(cruise_engaged);  // comma's engage/disengage tracking
+    safety.acc_main_on = (cruise_state == 3U) || cruise_engaged;  // cruise main on = 3, 4 or 5
   }
 
   if (msg_matches(msg, FORD_Steering_Data_FD1, FORD_MAIN_BUS)) {
@@ -256,6 +260,22 @@ static void ford_rx_hook(const CANPacket_t *msg) {
 //
 static bool ford_lat_ctl_mode_violation(uint32_t request, uint32_t precision, uint32_t hands_off) {
   return (request > 1U) || (precision > 1U) || (hands_off != 0U);
+}
+
+// ===== tx: every message the comma tries to send (true = allowed) =====
+// TRON camera-side ACC cancel: allow Personality_Data_FD1 (0x3E0, bus 2) feature 0x81F off (0) only while cruise is
+// engaged, then restore (1=Adaptive, 2=IACC) only after off was sent and cruise dropped, until next engagement.
+// Signals: MsgCntrFeatNoRq=0x81F, MsgCntrFeatConfigRq=0/1/2, MsgCntrDsplyOp_D_Rq=2 (set), MsgCntrPersIndex_D_Rq any, bytes 5-7 zero
+static bool ford_acc_mode_tx(const CANPacket_t *msg) {
+  const uint32_t req = GET_BYTES_BE(msg, 0, 4);  // feature ID (bytes 0-1) and config value (bytes 2-3)
+  const bool header_ok = ((msg->data[4] & 0x1FU) == 0x08U) && (GET_BYTES_BE(msg, 5, 3) == 0U);  // op=2 (set), unused bits/bytes zero
+  const bool acc_off = header_ok && (req == 0x081F0000U) && safety.cruise_engaged_prev;  // cancel allowed only while cruise engaged
+  const bool acc_on = header_ok && ((req == 0x081F0001U) || (req == 0x081F0002U)) &&
+                      safety.ford_acc_off_sent && !safety.cruise_engaged_prev;  // restore allowed only after off and cruise dropped
+  if (acc_off) {  // remember that openpilot turned 0x81F off so restore is permitted once PCM drops cruise
+    safety.ford_acc_off_sent = true;
+  }
+  return acc_off || acc_on;
 }
 
 static bool ford_tx_hook(const CANPacket_t *msg) {
@@ -320,6 +340,11 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     if (violation) {
       tx = false;
     }
+  }
+
+  // ===== Personality_Data_FD1 (TRON camera ACC cancel/restore) =====
+  if (msg->addr == FORD_Personality_Data_FD1) {  // 0x3E0 on bus 2:
+    tx = ford_acc_mode_tx(msg);  // allow only valid 0x81F off/restore transitions
   }
 
   // Safety check for Steering_Data_FD1 button signals
@@ -559,6 +584,14 @@ static safety_config ford_init(uint16_t param) {
     {FORD_Lane_Assist_Data1, 0, 16, .check_relay = true, .disable_static_blocking = true},
     {FORD_LateralMotionControl2, 0, 16, .check_relay = true},
   };
+  // Only HS2 switch modules need the camera menu request.
+  static const CanMsg FORD_TRON_HS2_TX_MSGS[] = {
+    {FORD_Steering_Data_FD1, 0, 8, .check_relay = false},
+    {FORD_Steering_Data_FD1, 2, 8, .check_relay = false},
+    {FORD_Lane_Assist_Data1, 0, 16, .check_relay = true, .disable_static_blocking = true},
+    {FORD_LateralMotionControl2, 0, 16, .check_relay = true},
+    {FORD_Personality_Data_FD1, 2, 8, .check_relay = false},
+  };
 #endif
 
   static const CanMsg FORD_CANFD_STOCK_TX_MSGS[] = {
@@ -597,6 +630,7 @@ static safety_config ford_init(uint16_t param) {
   safety_setup.ford_lka_fwd_available = ford_canfd || ford_status_417;
   safety.ford_lc_held = false;
   safety.ford_lka_hold_frames = 0U;
+  safety.ford_acc_off_sent = false;
 
   safety_config ret;
   if (ford_canfd) {
@@ -611,7 +645,9 @@ static safety_config ford_init(uint16_t param) {
                               : BUILD_SAFETY_CFG(ford_canfd_rx_checks, FORD_CANFD_LONG_TX_MSGS);
     }
     if (GET_FLAG(param, FORD_PARAM_TRON)) {
-      ret = BUILD_SAFETY_CFG(ford_tron_rx_checks, FORD_TRON_TX_MSGS);
+      const uint16_t FORD_PARAM_BP_HS2 = 0x200U;
+      ret = GET_FLAG(param, FORD_PARAM_BP_HS2) ? BUILD_SAFETY_CFG(ford_tron_rx_checks, FORD_TRON_HS2_TX_MSGS)
+                                              : BUILD_SAFETY_CFG(ford_tron_rx_checks, FORD_TRON_TX_MSGS);
     }
 #endif
   } else {

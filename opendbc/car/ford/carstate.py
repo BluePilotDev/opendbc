@@ -14,7 +14,7 @@ from opendbc.sunnypilot.car.ford.mads import MadsCarState
 from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import CarStateExt as BluePilotCarStateExt, can_messages, \
   CLUSTER_MIN_SPEED, CLUSTER_SPEED_HYST_GAP  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.carstate_ext import CarStateExt  # BluePilot (bp-full): Edge MK2
-from opendbc.sunnypilot.car.ford.bluepilot.mads_main_off import MadsMainOffExt  # BluePilot (bp-full): TRON main ends MADS
+from opendbc.sunnypilot.car.ford.bluepilot.mads_main_off import HS2_SCCM_CARS, MadsMainOffExt  # BluePilot (bp-full): TRON main ends MADS
 
 ButtonType = structs.CarState.ButtonEvent.Type
 GearShifter = structs.CarState.GearShifter
@@ -34,6 +34,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     MadsCarState.__init__(self, CP, CP_SP)
     CarStateExt.__init__(self, CP, CP_SP)  # BluePilot (bp-full): Edge MK2
     self.bp = BluePilotCarStateExt(CP)  # BluePilot (bp-full)
+    self.acc_adaptive = self.iacc_on = False
+    self.pers_index = 0
     self.bp_mads_main_off = MadsMainOffExt(CP)  # BluePilot (bp-full): TRON main ends MADS
     self.steering_tx_blocked = 0  # BluePilot: steering frames the panda refused, counted by CarInterface.update
     self.steering_returns: list[tuple[bytes, bool]] = []  # BluePilot: steering frames returned (on the bus or refused)
@@ -142,7 +144,14 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.accFaulted = cp.vl["EngBrakeData"]["CcStat_D_Actl"] in (1, 2)
     if not self.CP.openpilotLongitudinalControl:
       ret.accFaulted = ret.accFaulted or cp_cam.vl["ACCDATA"]["CmbbDeny_B_Actl"] == 1
-    self.bp_mads_main_off.update_carstate(ret, cp)  # BluePilot (bp-full): TRON main in MADS hides the truck's engage
+    if self.bp_mads_main_off.hs2_sccm:
+      self.pers_index = int(cp.vl["Personality_Data_FD1"]["MsgCntrPersIndex_D_Rq"])
+      acc = cp_cam.vl["ACCDATA_3"]
+      if cp_cam.ts_nanos["ACCDATA_3"]["AccMemEnbl_B_RqDrv"]:
+        self.acc_adaptive = acc["AccMemEnbl_B_RqDrv"] == 1
+        self.iacc_on = acc["IaccLamp_D_Rq"] == 1
+        ret.cruiseState.nonAdaptive |= not self.acc_adaptive
+    self.bp_mads_main_off.update_carstate(ret, cp, self.acc_adaptive)  # BluePilot (bp-full): TRON main in MADS hides the truck's engage
 
     # gear
     if self.CP.transmissionType == TransmissionType.automatic:
@@ -209,6 +218,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       pt_messages += CarStateExt.alt_steer_angle_messages()
     if not CP.flags & FordFlags.CANFD and limit_status_on_0x417(CP):  # BluePilot: optional, never required to arrive
       pt_messages.append(("TrailerAid_Data2", float('nan')))
+    if CP.flags & FordFlags.TRON and CP.carFingerprint in HS2_SCCM_CARS:
+      pt_messages.append(("Personality_Data_FD1", float('nan')))
     if firmware_control(CP_SP.safetyParam):  # BluePilot: required with firmware control only, as the panda requires it
       pt_messages.append(("BrakeSnData_3", 50))
     return {
