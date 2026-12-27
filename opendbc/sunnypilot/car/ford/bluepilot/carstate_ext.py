@@ -252,20 +252,22 @@ class CarStateExt:
       times = list(cp_cam.message_states[cp_cam.dbc.name_to_msg["Traffic_RecognitnData"].address].timestamps)[-len(frames):]
       times = [None] * (len(frames) - len(times)) + times
       for (v_limit, v_limit_unit, status), now in zip(frames, times, strict=True):
-        self.settle_sign_frame(self.sign_speed_limit(v_limit, v_limit_unit), v_limit in TSR_NO_LIMIT, status, now)
+        self.settle_sign_frame(self.sign_speed_limit(v_limit, v_limit_unit), v_limit in TSR_NO_LIMIT, status, now,
+                               (v_limit, v_limit_unit))
     return self.speed_limit
 
-  def settle_sign_frame(self, limit: float, no_limit: bool, status: float, now: int | None) -> None:
+  def settle_sign_frame(self, limit: float, no_limit: bool, status: float, now: int | None, sent: tuple) -> None:
     """One sign frame: its limit in m/s (0 if it has none or cannot be read), whether the camera says there is no
-    limit, the camera's status for the value, and when the frame came (ns; None if that is not known)."""
+    limit, the camera's status for the value, when the frame came (ns; None if that is not known), and the value and
+    unit as sent. A run of changed frames is one value as sent: two values that both cannot be read are not one run."""
     pending, self.speed_limit_pending = self.speed_limit_pending, None
     if status in (TSR_LIMIT_CHANGED, TSR_LIMIT_RELIABLE):
       self.speed_limit_marked = True
     if no_limit or status == TSR_LIMIT_RELIABLE or not self.speed_limit_marked:
       self.speed_limit = limit
     elif status == TSR_LIMIT_CHANGED and limit != self.speed_limit and now is not None:
-      if pending is None or pending[0] != limit or now - pending[2] > TSR_FRAME_GAP_NS:
-        pending = [limit, now, now]
+      if pending is None or pending[0] != sent or now - pending[2] > TSR_FRAME_GAP_NS:
+        pending = [sent, now, now]
       pending[2] = now
       if now - pending[1] > TSR_LIMIT_CHANGED_MAX_NS:
         self.speed_limit = limit

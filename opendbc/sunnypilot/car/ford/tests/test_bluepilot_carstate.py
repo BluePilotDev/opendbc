@@ -383,6 +383,16 @@ class TestSettledSpeedLimit(unittest.TestCase):
     self.assertEqual(self._camera(30, self.CHANGED), [30])
 
 
+  def test_unreadable_values_that_differ_are_not_one_run(self):
+    # two values with no unit both read as no limit; taking turns, neither is shown for more than a frame, so
+    # together they must not clear a limit the camera stood behind
+    self.assertEqual(self.camera.update([(45, self.RELIABLE)]), 45)
+    for unit in self.NO_UNITS:
+      self.assertEqual({self.camera.update([(25 if i % 2 else 40, self.CHANGED, unit)]) for i in range(20)}, {45})
+    # the same value with no unit, 8 frames in a row, still does
+    self.assertEqual([self.camera.update([(25, self.CHANGED, 0)]) for _ in range(8)], [45] * 7 + [0])
+
+
 class TestSettledSpeedLimitAnySequence(unittest.TestCase):
   """Every order of values, units and statuses, not only the ones thought of: once the camera has marked a value, a
   value becomes the limit only in a frame that marks it reliable, or that marks it changed for the 8th second in a
@@ -420,6 +430,7 @@ class TestSettledSpeedLimitAnySequence(unittest.TestCase):
         elif limit != before:
           run = frames[max(0, i - self.FALLBACK_FRAMES + 1):i + 1]
           self.assertEqual([(self._mph(f), f[1]) for f in run], [(limit, self.CHANGED)] * self.FALLBACK_FRAMES, where)
+          self.assertEqual(len({(f[0], f[2]) for f in run}), 1, where)   # one value as sent, not several unreadable ones
         before = limit
 
   def test_how_the_frames_are_grouped_into_updates_does_not_change_the_limit(self):
