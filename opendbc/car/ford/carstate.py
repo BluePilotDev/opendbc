@@ -8,7 +8,7 @@ from opendbc.car.ford.values import DBC, CarControllerParams, FordFlags
 from opendbc.car.interfaces import CarStateBase
 from opendbc.bluepilot_lateral.host_types import PscmStatus  # BluePilot
 from opendbc.bluepilot_lateral.core.strategy import limit_status_on_0x417  # BluePilot
-from opendbc.bluepilot_lateral.core.values_ext import firmware_control  # BluePilot
+from opendbc.bluepilot_lateral.core.values_ext import measures_on_0x077  # BluePilot
 
 from opendbc.sunnypilot.car.ford.mads import MadsCarState
 from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import CarStateExt as BluePilotCarStateExt, can_messages, \
@@ -55,9 +55,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.pscm_lc_state = None
     self.limit_status_0x417 = not CP.flags & FordFlags.CANFD and limit_status_on_0x417(CP)
     self._limit_417_ts, self._limit_417_age = 0, PSCM_LIMIT_417_MAX_AGE_FRAMES
-    # BluePilot: with firmware control selected at car start (startup bit 6), the yaw rate the band on its rows without
-    # path angle is measured on, as the panda measures it (modes/ford.h): the last 0x077 sample that carries a value,
-    # held over a late or no-value frame as the panda holds its measurement; 0 before any, and always 0 without it.
+    # BluePilot: with firmware control selected at car start (startup bit 6), or classic with bit 12, the yaw rate the
+    # band (firmware control's rows without path angle, classic's deviation clip) is measured on, as the panda measures
+    # it (modes/ford.h): the last 0x077 sample that carries a value, held over a late or no-value frame as the panda holds
+    # its measurement; 0 before any, and always 0 without it.
     # The panda divides each sample by the speed it holds when the frame arrives, and 0x077 and the speed (0x415) each
     # come every 20 ms, about 10 ms apart: yaw_rate_meas_speeds are the speeds it can have used for this sample, the
     # speed before and after the frames that brought it (one when no speed frame came with it)
@@ -65,7 +66,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.yaw_rate_meas_speeds: tuple[float, ...] = (0.0,)
     self._speed_ts, self._speed_last = 0, 0.0
     self._yaw_077_meas_ts = 0
-    self.yaw_rate_077 = firmware_control(CP_SP.safetyParam)  # BluePilot: 0x077 is parsed (get_can_parsers)
+    self.yaw_rate_077 = measures_on_0x077(CP_SP.safetyParam)  # BluePilot: 0x077 is parsed (get_can_parsers)
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -223,7 +224,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       pt_messages += CarStateExt.alt_steer_angle_messages()
     if not CP.flags & FordFlags.CANFD and limit_status_on_0x417(CP):  # BluePilot: optional, never required to arrive
       pt_messages.append(("TrailerAid_Data2", float('nan')))
-    if firmware_control(CP_SP.safetyParam):  # BluePilot: required with firmware control only, as the panda requires it
+    if measures_on_0x077(CP_SP.safetyParam):  # BluePilot: required where it is measured on, as the panda requires it
       pt_messages.append(("BrakeSnData_3", 50))
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CanBus(CP).main),

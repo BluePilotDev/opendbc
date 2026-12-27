@@ -9,7 +9,7 @@ from opendbc.car.lateral import MAX_LATERAL_ACCEL, MAX_LATERAL_JERK
 from opendbc.car.ford.values import FordSafetyFlags
 from opendbc.car.structs import CarParams
 from opendbc.sunnypilot.car.ford.bluepilot.interfaces_ext import FORD_SAFETY_BP_STATUS_417, FORD_SAFETY_BP_STOCK_LONG
-from opendbc.bluepilot_lateral.core.values_ext import FordSafetyFlagsSP
+from opendbc.bluepilot_lateral.core.values_ext import FordSafetyFlagsSP, measures_on_0x077
 
 MSG_BrakeSysFeatures = 0x415       # RX from ABS, for vehicle speed
 MSG_EngVehicleSpThrottle2 = 0x202  # RX from PCM, for second vehicle speed
@@ -102,9 +102,9 @@ class TestFordSafetyBase(common.CarSafetyTest):
 
   @property
   def _firmware_control(self) -> bool:
-    """BluePilot: firmware control was selected at car start (startup bit 6): the panda measures the curvature on 0x077
-    and requires it"""
-    return bool(self._safety_param_sp & FordSafetyFlagsSP.BP_FIRMWARE)
+    """BluePilot: firmware control was selected at car start (startup bit 6), or classic with bit 12 (#102): the panda
+    measures the curvature on 0x077 and requires it"""
+    return measures_on_0x077(self._safety_param_sp)
 
   # Driver brake pedal
   def _user_brake_msg(self, brake: bool):

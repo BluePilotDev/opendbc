@@ -11,6 +11,7 @@ car's own ACC, and no toggle.
 Called at the end of CarInterface._get_params() in opendbc/car/ford/interface.py.
 """
 from opendbc.bluepilot_lateral.core.strategy import status_on_0x417
+from opendbc.bluepilot_lateral.core.values_ext import FordSafetyFlagsSP
 from opendbc.car import structs
 from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.values import FordFlags, FordSafetyFlags
@@ -73,8 +74,13 @@ def apply_status_417_safety_param(CP: structs.CarParams) -> None:
     safety.safetyParam &= ~FORD_SAFETY_BP_STATUS_417
 
 
-def apply_ford_ext_params_sp(ret: structs.CarParamsSP, stock_cp: structs.CarParams) -> None:
+def apply_ford_ext_params_sp(ret: structs.CarParamsSP, stock_cp: structs.CarParams, fingerprint) -> None:
   """Called at the end of CarInterface._get_params_sp() in opendbc/car/ford/interface.py."""
   # ICBM: sunnypilot/car/ford/bluepilot/icbm.py. Not on the 16-byte platforms (FordFlags.TRON): their set-speed presses
   # have not been tried on those cars, and the only button presses sent there are upstream's
   ret.intelligentCruiseButtonManagementAvailable = not stock_cp.flags & FordFlags.TRON
+  # the brake module's compensated yaw rate (0x077) on the main bus: BluePilot's own lateral measures on it, in the car
+  # state and the panda, as firmware control does (startup bit 12, BluePilotDev/bluepilot-lateral#102). The library
+  # applies it only to classic without its pinion source (values_ext.measures_on_0x077, safety/ford.h ford_bp_init)
+  if 0x77 in fingerprint[CanBus(fingerprint=fingerprint).main]:
+    ret.safetyParam |= FordSafetyFlagsSP.COMPENSATED_YAW

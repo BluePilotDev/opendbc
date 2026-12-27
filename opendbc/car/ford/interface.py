@@ -150,6 +150,6 @@ class CarInterface(CarInterfaceBase):
   @staticmethod
   def _get_params_sp(stock_cp: structs.CarParams, ret: structs.CarParamsSP, candidate, fingerprint: dict[int, dict[int, int]],
                      car_fw: list[structs.CarParams.CarFw], alpha_long: bool, is_release_sp: bool, docs: bool) -> structs.CarParamsSP:
-    apply_ford_ext_params_sp(ret, stock_cp)  # BluePilot (bp-full): every Ford but the 16-byte (TRON) platforms ICBM-available
+    apply_ford_ext_params_sp(ret, stock_cp, fingerprint)  # BluePilot (bp-full): ICBM-available but TRON; 0x077's startup bit
     record_radar_on_bus(ret, fingerprint)  # BluePilot: the CAN FD radar on bus 1, for its setting at setup_interfaces
     return ret
