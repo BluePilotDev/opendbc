@@ -7,7 +7,7 @@ from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.interface import CarInterface
 from opendbc.car.ford.values import CAR, DBC, CarControllerParams
-from opendbc.sunnypilot.car.ford.bluepilot.longitudinal_ext import LongitudinalExt
+from opendbc.sunnypilot.car.ford.bluepilot.longitudinal_ext import FOLLOWING_ACCEL_ROC, LongitudinalExt
 
 MPH = 0.44704
 
@@ -173,6 +173,25 @@ class TestLongitudinalExt(unittest.TestCase):
     accel, _, brake, _ = self.drive(55, -2.0, 10, None, last=accel)
     self.assertAlmostEqual(accel, -2.0)
     self.assertTrue(brake)
+
+  def test_a_far_lead_appearing_mid_brake_keeps_the_brake(self):
+    # a lead with more than 8 s to collision brings the slow onset back; a brake already applied is kept, not started over
+    far = dict(dRel=60.0, vRel=-1.0, vLead=23.6)
+    accel, _, _, _ = self.drive(55, -2.0, 100)
+    self.assertAlmostEqual(accel, -2.0)
+    for _ in range(20):
+      accel, _, brake, _ = self.drive(55, -2.0, 1, far, last=accel)
+      self.assertAlmostEqual(accel, -2.0)
+      self.assertTrue(brake)
+
+  def test_a_far_lead_appearing_as_braking_starts_goes_on_at_the_slow_onset(self):
+    far = dict(dRel=60.0, vRel=-1.0, vLead=23.6)
+    accel, _, _, _ = self.drive(55, -2.0, 1)
+    self.assertAlmostEqual(accel, -ONSET)
+    for _ in range(20):
+      before = accel
+      accel, _, _, _ = self.drive(55, -2.0, 1, far, last=accel)
+      self.assertAlmostEqual(accel, before - FOLLOWING_ACCEL_ROC)
 
   def test_no_lead_gentle_slowdown_stays_coasting_through_the_car_controller(self):
     accel, _, brake, _ = self.drive(55, -0.4, 100)
