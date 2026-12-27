@@ -108,6 +108,19 @@ class TestWheelAlertExt(unittest.TestCase):
   def test_no_alert_no_vibration(self):
     self.assertEqual(set(self.run_frames(WheelAlertExt(CP), 500)), {REST})
 
+  def test_a_departure_shake_stops_when_the_departure_warning_is_switched_off(self):
+    ext = WheelAlertExt(CP)
+    self.assertNotEqual(self.run_frames(ext, 1, rightLaneDepart=True), [REST])
+    self.assertEqual(set(self.run_frames(ext, 100, params=ON[:1], rightLaneDepart=True)), {REST})
+    # a take-control shake does not depend on that setting
+    ext = WheelAlertExt(CP)
+    self.run_frames(ext, 1, **TAKE_CONTROL)
+    self.assertNotEqual(self.run_frames(ext, 50, params=ON[:1], **TAKE_CONTROL)[0], REST)
+    # and an ordinary short departure still gets its whole burst
+    ext = WheelAlertExt(CP)
+    self.run_frames(ext, 1, rightLaneDepart=True)
+    self.assertTrue(REST not in self.run_frames(ext, 99))
+
   def test_baseline_is_idle_with_an_intensity(self):
     vl = decode(WheelAlertExt(CP).update(NS(hudControl=hud(), latActive=False), NS(params=ON), [lka_frame()], True)[0])
     self.assertEqual((vl["LdwActvStats_D_Req"], vl["LdwActvIntns_D_Req"], vl["LkaActvStats_D2_Req"]), (0, 3, 0))

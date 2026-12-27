@@ -95,9 +95,10 @@ class WheelAlertExt:
       return can_sends
 
     level, status = wanted(CC.hudControl)
-    if level == DEPARTURE and (CC.latActive or not published_bool(CC_SP, "IsLdwEnabled", WHEEL_ALERT_PARAMS)):
+    no_departure = CC.latActive or not published_bool(CC_SP, "IsLdwEnabled", WHEEL_ALERT_PARAMS)
+    if level == DEPARTURE and no_departure:
       level, status = NONE, LDW_IDLE
-    if self.level == DEPARTURE and CC.latActive:  # openpilot took the steering: the departure is over
+    if self.level == DEPARTURE and no_departure:  # openpilot took the steering, or the warning was switched off: it is over
       self.reset()
 
     if level == NONE:
