@@ -26,7 +26,8 @@ def step(ext, accel, gas, regen=True, v=15.0, limit_kw=None, a_ego=0.0, stopping
   cc_sp = NS(leadOne=NS(status=False, dRel=0.0, vRel=0.0, vLead=0.0),
              params=[NS(key="BPLongRegenBlend", value="1" if regen else "0")])
   cs = NS(out=NS(vEgo=v, aEgo=a_ego, gasPressed=False, brakePressed=False), bp=NS(regen_power_limit_kw=limit_kw))
-  return ext.update(NS(longActive=True), cc_sp, cs, accel, gas, 0.0, stopping)
+  # actuators.accel is the planner's own demand, which no-lead braking reads
+  return ext.update(NS(longActive=True, actuators=NS(accel=accel)), cc_sp, cs, accel, gas, 0.0, stopping)
 
 
 class TestRegenMath(unittest.TestCase):
@@ -109,6 +110,19 @@ class TestRegenGates(unittest.TestCase):
   def test_a_full_pack_pushes_decel_to_the_friction_brakes(self):
     _, gas, brake, _ = step(make(deep=True), -0.8, -0.8, limit_kw=5.0)
     self.assertTrue(brake and gas == INACTIVE)
+
+  def test_no_lead_above_50_mph_a_firm_slowdown_is_slowed_for(self):
+    # BP longitudinal with no lead coasts a gentle slowdown (regen only) and passes a firm one on: to regen where
+    # deep regen is allowed, to the friction brakes where it is not
+    for deep in (False, True):
+      accel, gas, brake, _ = step(make(deep=deep), -0.3, -0.3, v=25.0)
+      self.assertEqual((accel, gas, brake), (0.0, -0.3, False))
+    accel, gas, brake, precharge = step(make(), -1.0, -1.0, v=25.0)
+    self.assertEqual((accel, gas, brake, precharge), (-1.0, INACTIVE, True, True))
+    accel, gas, brake, _ = step(make(deep=True), -1.0, -1.0, v=25.0)
+    self.assertEqual(accel, -1.0)
+    self.assertAlmostEqual(gas, regen_request(-1.0))
+    self.assertFalse(brake)
 
   def test_mass_table_covers_both_mach_e_generations(self):
     self.assertEqual(FORD_REGEN_MASS_KG['FORD_MUSTANG_MACH_E_MK1'], FORD_REGEN_MASS_KG['FORD_MUSTANG_MACH_E_MK1_5'])
