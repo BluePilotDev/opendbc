@@ -81,11 +81,6 @@ def _canfd_automatic(CP) -> bool:
   return bool(CP.flags & FordFlags.CANFD) and CP.transmissionType == TransmissionType.automatic
 
 
-def _has_one_pedal(CP) -> bool:
-  """The cars deep regen can apply to: a BEV reporting its pack limit, or one with its own floor (the Lightning)."""
-  return bool(CP.flags & FORD_FLAG_BP_CHARGING_DATA) or CP.carFingerprint in FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M
-
-
 def can_messages(CP) -> tuple[list, list]:
   """(powertrain, camera) messages to register with fixed frequencies (BP7's, and IPMA_Data's) before anything reads them:
   a message first read without one is required, and a car without it would lose CAN validity.
@@ -95,10 +90,9 @@ def can_messages(CP) -> tuple[list, list]:
     pt.append(("Cluster_HEV_Data2", float('nan')))
   if CP.flags & FORD_FLAG_BP_CHARGING_DATA:
     pt.append(("Battery_Traction_5_FD1", float('nan')))
+    pt.append(("HEV_Powertrain_Data6", float('nan')))  # 1-Pedal Drive state
   if CP.carFingerprint in FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M:
     pt.append(("VehicleOperatingModes", float('nan')))
-  if _has_one_pedal(CP):
-    pt.append(("HEV_Powertrain_Data6", float('nan')))  # 1-Pedal Drive state
   if CP.flags & FORD_FLAG_BP_HEV_BATTERY_DATA:
     pt += [(m, float('nan')) for m in ("Battery_Traction_1_FD1", "Battery_Traction_3_FD1", "Battery_Traction_4_FD1", "MtrTracData_1_FD1")]
   # the posted limit: optional on every Ford (BP7 required it on CAN FD, so a CAN FD Ford without sign recognition lost CAN validity)
@@ -159,14 +153,13 @@ class CarStateExt:
     if self.CP.flags & FORD_FLAG_BP_CHARGING_DATA:
       fresh = self._fresh(cp, "Battery_Traction_5_FD1", "BattTrac2_Pw_ChrgInst")  # a limit that stopped arriving is 0: no regen
       self.regen_power_limit_kw = cp.vl["Battery_Traction_5_FD1"]["BattTrac2_Pw_ChrgInst"] / 1000.0 if fresh else 0.0
+      self.one_pedal_drive = (self._fresh(cp, "HEV_Powertrain_Data6", "OnePdlDrv_B_Stat", ONE_PEDAL_STALE_FRAMES) and
+                              cp.vl["HEV_Powertrain_Data6"]["OnePdlDrv_B_Stat"] == 1)
     elif self.CP.carFingerprint in FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M:
       fresh = self._fresh(cp, "VehicleOperatingModes", "PrplWhlRgenMn_Tq_Actl")
       torque = max(-cp.vl["VehicleOperatingModes"]["PrplWhlRgenMn_Tq_Actl"], 0.0) if fresh else 0.0
       radius = FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M[self.CP.carFingerprint]
       self.regen_power_limit_kw = torque / radius * max(ret.vEgo, 1.0) / 1000.0
-    if _has_one_pedal(self.CP):
-      self.one_pedal_drive = (self._fresh(cp, "HEV_Powertrain_Data6", "OnePdlDrv_B_Stat", ONE_PEDAL_STALE_FRAMES) and
-                              cp.vl["HEV_Powertrain_Data6"]["OnePdlDrv_B_Stat"] == 1)
     if self.publish_illumination:
       self.car_state_bp["illumination"] = self.illumination(cp)
     if self.CP.flags & FordFlags.CANFD and cp_cam.ts_nanos["LaneChange_Disp"]["LaneChgStat_D_Dsply"] > 0:

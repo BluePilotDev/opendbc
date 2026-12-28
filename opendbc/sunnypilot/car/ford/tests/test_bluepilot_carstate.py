@@ -134,18 +134,6 @@ class TestCarStateExt(unittest.TestCase):
       CS.update(parsers)
     self.assertEqual(CS.bp.regen_power_limit_kw, 0.0)
 
-  def test_lightning_reads_one_pedal_drive(self):
-    car = CAR.FORD_F_150_LIGHTNING_MK1
-    CP, CS = _car_state(car, (0x365,))
-    parsers = CS.get_can_parsers(CP, structs.CarParamsSP())
-    msg = CANPacker(DBC[car][Bus.pt]).make_can_msg("HEV_Powertrain_Data6", parsers[Bus.pt].bus, {"OnePdlDrv_B_Stat": 1})
-    CS.update(parsers)
-    self.assertFalse(CS.bp.one_pedal_drive)
-    for p in parsers.values():
-      p.update([(1, [msg])])
-    CS.update(parsers)
-    self.assertTrue(CS.bp.one_pedal_drive)
-
   def test_pack_sensor_fault_and_unknown_codes_read_as_unavailable(self):
     for raw in (1022, 1023):  # BattTrac_Te_Actl "Unknown" and "Fault"
       with self.subTest(raw=raw):

@@ -16,7 +16,7 @@ from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.values import FordFlags, FordSafetyFlags
 from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import (FORD_FLAG_BP_CHARGING_DATA, FORD_FLAG_BP_HEV_BATTERY_DATA,
                                                                 FORD_FLAG_BP_HEV_CLUSTER_DATA)
-from opendbc.sunnypilot.car.ford.bluepilot.values_bp import FORD_REGEN_CAR_FLOOR, FordSafetyFlagsBP
+from opendbc.sunnypilot.car.ford.bluepilot.values_bp import FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M, FordSafetyFlagsBP
 
 # Safety param bit (ford.h): restrict a CAN Ford to the stock TX set (no ACCDATA), so the car's
 # own ACC runs. Upstream's CAN Ford always gets the longitudinal set, so the bit is BluePilot's
@@ -55,12 +55,10 @@ def apply_ford_ext_params(ret: structs.CarParams, alpha_long: bool, fingerprint)
 
 
 def apply_regen_safety_param(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
-  """Deep regen coasting needs a car with its own floor, or a BEV that reports the live pack limit."""
-  if CP.brand != "ford" or int(params_dict.get("BPLongRegenBlend", 0) or 0) != 1:
-    return
-  if CP.carFingerprint in FORD_REGEN_CAR_FLOOR:
-    CP_SP.safetyParam |= FordSafetyFlagsBP.REGEN_BLEND_LIMITED
-  elif CP.flags & FORD_FLAG_BP_CHARGING_DATA:
+  """Deep regen coasting needs the live pack limit, so only a BEV that reports it may ask the panda for the deeper floor.
+  The Lightning stays at the stock floor: nothing deeper has been driven on it."""
+  if (CP.brand == "ford" and CP.flags & FORD_FLAG_BP_CHARGING_DATA and CP.carFingerprint not in FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M
+      and int(params_dict.get("BPLongRegenBlend", 0) or 0) == 1):
     CP_SP.safetyParam |= FordSafetyFlagsBP.REGEN_BLEND
 
 
