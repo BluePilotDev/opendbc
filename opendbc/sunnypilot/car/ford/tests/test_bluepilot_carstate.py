@@ -143,6 +143,20 @@ class TestCarStateExt(unittest.TestCase):
       CS.update(parsers)
     self.assertEqual(CS.bp.regen_power_limit_kw, 0.0)
 
+  def test_one_pedal_drive_is_read_and_expires(self):
+    CP, CS = _car_state(CAR.FORD_MUSTANG_MACH_E_MK1, (0x365, 0x07B, 0x24D))
+    parsers = CS.get_can_parsers(CP, structs.CarParamsSP())
+    packer = CANPacker(DBC[CAR.FORD_MUSTANG_MACH_E_MK1][Bus.pt])
+    for t, on in enumerate((0, 1), start=1):
+      msg = packer.make_can_msg("HEV_Powertrain_Data6", parsers[Bus.pt].bus, {"OnePdlDrv_B_Stat": on})
+      for p in parsers.values():
+        p.update([(t, [msg])])
+      CS.update(parsers)
+      self.assertEqual(CS.bp.one_pedal_drive, bool(on))
+    for _ in range(301):  # the message stops: unknown is off
+      CS.update(parsers)
+    self.assertFalse(CS.bp.one_pedal_drive)
+
   def test_optional_messages_never_required(self):
     # a car without the hybrid, lamp or sign recognition messages keeps CAN validity, CAN and CAN FD alike
     for car in (CAR.FORD_ESCAPE_MK4, CAR.FORD_F_150_MK14):

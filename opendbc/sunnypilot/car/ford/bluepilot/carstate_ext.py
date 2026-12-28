@@ -61,6 +61,7 @@ PARK_AID_FRONT = ("ParkAid_Aud_Warn_Stat", ("PrkAidSnsFlCrnr_D_Stat", "PrkAidSns
 PARK_AID_REAR = ("ParkAid_Aud_Warn_Stat2", ("PrkAidSnsRlCrnr_D_Stat", "PrkAidSnsRlCntr_D_Stat", "PrkAidSnsRrCntr_D_Stat",
                                             "PrkAidSnsRrCrnr_D_Stat"))
 STALE_FRAMES = 100  # car state updates (1 s at 100 Hz) without a new frame before an optional message counts as gone
+ONE_PEDAL_STALE_FRAMES = 300  # HEV_Powertrain_Data6 is a 1 Hz message
 
 HEV_POWER_FLOW_MODES = {
   0: "", 1: "Hybrid Drive", 2: "Charging HV Battery", 3: "Idle", 4: "Idle with Charging", 5: "Electric Drive",
@@ -88,6 +89,7 @@ def can_messages(CP) -> tuple[list, list]:
     pt.append(("Cluster_HEV_Data2", float('nan')))
   if CP.flags & FORD_FLAG_BP_CHARGING_DATA:
     pt.append(("Battery_Traction_5_FD1", float('nan')))
+    pt.append(("HEV_Powertrain_Data6", float('nan')))  # 1-Pedal Drive state
   if CP.flags & FORD_FLAG_BP_HEV_BATTERY_DATA:
     pt += [(m, float('nan')) for m in ("Battery_Traction_1_FD1", "Battery_Traction_3_FD1", "Battery_Traction_4_FD1", "MtrTracData_1_FD1")]
   # the posted limit: optional on every Ford (BP7 required it on CAN FD, so a CAN FD Ford without sign recognition lost CAN validity)
@@ -127,6 +129,7 @@ class CarStateExt:
     self.frames_seen: dict[str, tuple[int, int]] = {}  # frame timestamp and age in updates per message
     self.lane_change_disp_stock: dict | None = None  # the camera's last 0x4D6 frame, once one has arrived
     self.regen_power_limit_kw = None  # what the pack will take now; None without FORD_FLAG_BP_CHARGING_DATA
+    self.one_pedal_drive = False  # the driver's 1-Pedal Drive setting; False when unknown
     # The host sets this once its cereal has CarStateBP.illumination. Until then the field stays out of car_state_bp:
     # a host without it fails to publish carStateBP on a key it doesn't know (this repo's pin can move ahead of the host).
     self.publish_illumination = False
@@ -146,6 +149,8 @@ class CarStateExt:
     if self.CP.flags & FORD_FLAG_BP_CHARGING_DATA:
       fresh = self._fresh(cp, "Battery_Traction_5_FD1", "BattTrac2_Pw_ChrgInst")  # a limit that stopped arriving is 0: no regen
       self.regen_power_limit_kw = cp.vl["Battery_Traction_5_FD1"]["BattTrac2_Pw_ChrgInst"] / 1000.0 if fresh else 0.0
+      self.one_pedal_drive = (self._fresh(cp, "HEV_Powertrain_Data6", "OnePdlDrv_B_Stat", ONE_PEDAL_STALE_FRAMES) and
+                              cp.vl["HEV_Powertrain_Data6"]["OnePdlDrv_B_Stat"] == 1)
     if self.publish_illumination:
       self.car_state_bp["illumination"] = self.illumination(cp)
     if self.CP.flags & FordFlags.CANFD and cp_cam.ts_nanos["LaneChange_Disp"]["LaneChgStat_D_Dsply"] > 0:
@@ -281,14 +286,14 @@ class CarStateExt:
     return dict(dataAvailable=True, dimmingLevel=int(body["Dimming_Lvl"]), dayNight=int(body["Day_Night_Status"]),
                 ambientLight=int(body["Litval"]))
 
-  def _fresh(self, cp, msg: str, sig: str) -> bool:
-    """A frame of `msg` arrived in the last STALE_FRAMES updates: an optional message keeps its last values
+  def _fresh(self, cp, msg: str, sig: str, max_age: int = STALE_FRAMES) -> bool:
+    """A frame of `msg` arrived in the last `max_age` updates: an optional message keeps its last values
     after it stops, and those must not be used from a module that went quiet."""
     ts = cp.ts_nanos[msg][sig]
     last_ts, since = self.frames_seen.get(msg, (0, 0))
     since = 0 if ts != last_ts else since + 1
     self.frames_seen[msg] = (ts, since)
-    return ts > 0 and since < STALE_FRAMES
+    return ts > 0 and since < max_age
 
   def park_aid(self, cp_cam) -> dict:
     """The module's parking zones and status for cereal's CarStateBP.ParkAid."""

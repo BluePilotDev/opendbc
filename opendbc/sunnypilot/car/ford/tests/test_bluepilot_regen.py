@@ -22,10 +22,10 @@ def make(flags=FORD_FLAG_BP_HEV_CLUSTER_DATA, deep=False, car='FORD_MUSTANG_MACH
   return LongitudinalExt(CP, CP_SP)
 
 
-def step(ext, accel, gas, regen=True, v=15.0, limit_kw=None, a_ego=0.0, stopping=False):
+def step(ext, accel, gas, regen=True, v=15.0, limit_kw=None, a_ego=0.0, stopping=False, one_pedal=True):
   cc_sp = NS(leadOne=NS(status=False, dRel=0.0, vRel=0.0, vLead=0.0),
              params=[NS(key="BPLongRegenBlend", value="1" if regen else "0")])
-  cs = NS(out=NS(vEgo=v, aEgo=a_ego, gasPressed=False, brakePressed=False), bp=NS(regen_power_limit_kw=limit_kw))
+  cs = NS(out=NS(vEgo=v, aEgo=a_ego, gasPressed=False, brakePressed=False), bp=NS(regen_power_limit_kw=limit_kw, one_pedal_drive=one_pedal))
   return ext.update(NS(longActive=True), cc_sp, cs, accel, gas, 0.0, stopping)
 
 
@@ -99,6 +99,10 @@ class TestRegenGates(unittest.TestCase):
     self.assertAlmostEqual(gas, regen_request(-1.0))
     accel, gas, brake, _ = step(make(deep=False), -1.0, -1.0)
     self.assertTrue(brake)
+
+  def test_deep_regen_needs_one_pedal_drive(self):
+    _, gas, brake, _ = step(make(deep=True), -1.0, -1.0, one_pedal=False)
+    self.assertEqual((gas, brake), (INACTIVE, True))
 
   def test_shortfall_holds_the_stock_floor_until_the_event_ends(self):
     ext = make(deep=True)

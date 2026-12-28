@@ -147,7 +147,8 @@ class LongitudinalExt:
 
   def _regen(self, CS, accel, gas, accel_due_to_pitch):
     """Regen coasting on the final request. Returns (gas, brake_actuate, gas_floor)."""
-    deep = self.deep_regen_allowed
+    # deep regen only with the driver's 1-Pedal Drive on: with it off the car is set up to coast, and delivers less
+    deep = self.deep_regen_allowed and getattr(getattr(CS, 'bp', None), 'one_pedal_drive', False)
     gas_floor = REGEN_MIN_GAS if deep else MIN_GAS
     plan_floor = REGEN_PLAN_FLOOR if deep else MIN_GAS
     floor = regen_floor(plan_floor, getattr(getattr(CS, 'bp', None), 'regen_power_limit_kw', None), CS.out.vEgo, self.regen_mass_kg)
