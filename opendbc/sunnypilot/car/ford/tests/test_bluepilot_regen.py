@@ -84,6 +84,15 @@ class TestRegenGates(unittest.TestCase):
       accel, gas, brake, _ = step(ext, -1.0, -1.0)
     self.assertTrue(brake and gas == INACTIVE)  # past the -0.5 floor: friction brakes
 
+  def test_a_hybrid_brakes_earlier_than_an_ev(self):
+    hybrid = make(car='FORD_F_150_MK14')
+    for accel, expected in ((-0.28, False), (-0.32, True), (-0.20, True), (-0.10, False)):  # on below -0.30, off above -0.15
+      _, _, brake, _ = step(hybrid, accel, accel)
+      self.assertEqual(brake, expected, accel)
+    for car in ('FORD_F_150_LIGHTNING_MK1', 'FORD_MUSTANG_MACH_E_MK1', 'FORD_MUSTANG_MACH_E_MK1_5'):
+      _, gas, brake, _ = step(make(car=car), -0.5, -0.5)
+      self.assertEqual((gas, brake), (-0.5, False), car)
+
   def test_deep_regen_needs_the_init_flag(self):
     accel, gas, brake, _ = step(make(deep=True), -1.0, -1.0)
     self.assertFalse(brake)

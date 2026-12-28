@@ -14,7 +14,7 @@ from collections import deque, namedtuple
 
 import numpy as np
 
-from opendbc.car.ford.values import CarControllerParams
+from opendbc.car.ford.values import CAR, CarControllerParams
 from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import FORD_FLAG_BP_HEV_CLUSTER_DATA
 from opendbc.sunnypilot.car.ford.bluepilot.published import published_bool
 from opendbc.sunnypilot.car.ford.bluepilot.values_bp import (FORD_REGEN_MASS_DEFAULT_KG, FORD_REGEN_MASS_KG, REGEN_MIN_GAS,
@@ -30,6 +30,12 @@ BPX_LONG_PARAMS = {
 MAX_URBAN_SPEED_MPH = 45.0
 FOLLOWING_ACCEL_ROC = 0.002  # max accel change per step in following mode
 
+# The brake-onset limit lets the car coast up to a slower lead. It's skipped when coasting can't stop the closing in
+# time: matching the lead's speed before the gap falls to MIN_GAP_DIST + MIN_GAP_TIME would take more than COAST_DECEL.
+COAST_DECEL = -0.4  # m/s^2
+MIN_GAP_DIST = 4.0  # m
+MIN_GAP_TIME = 0.8  # s
+
 # brake and pre-charge hysteresis, m/s^2
 BRAKE_ACTUATE_TARGET = -0.14
 BRAKE_ACTUATE_RELEASE = -0.06
@@ -44,6 +50,10 @@ MIN_GAS = CarControllerParams.MIN_GAS
 BrakeThresholds = namedtuple('BrakeThresholds', ['on', 'off'])
 BRAKE_STOCK = BrakeThresholds(on=BRAKE_ACTUATE_TARGET, off=BRAKE_ACTUATE_RELEASE)
 BRAKE_REGEN = BrakeThresholds(on=-0.55, off=-0.40)  # panda floor at MIN_GAS
+# Hybrid: regen flattens out past a request of about -0.25 (-0.5 delivers about -0.34), and the car blends its own regen into
+# a light brake request, so the brake flag comes in earlier than on an EV. Measured on the F-150 hybrid.
+BRAKE_REGEN_HYBRID = BrakeThresholds(on=-0.30, off=-0.15)
+REGEN_EV_CARS = (CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_MUSTANG_MACH_E_MK1, CAR.FORD_MUSTANG_MACH_E_MK1_5)
 REGEN_MIN_SPEED = 3.0  # m/s; below this (and when stopping) regen is off
 
 # Deep regen. On the Mach-E the car delivers ~0.63-0.66x of a propulsion request (+ drag), so a planned decel
@@ -52,6 +62,13 @@ REGEN_CAL_KNEE = 0.3
 REGEN_CAL_SLOPE = 1.5
 REGEN_LIMIT_MARGIN = 0.95  # share of the pack's charge-power limit regen is assumed to use
 FRICTION_BACKUP_MIN_REQUEST = 0.3  # m/s^2: the failing-regen backup needs at least this much brake request
+
+
+def required_decel(d_rel, v_rel, v_lead, a_lead):
+  """Accel that brings the closing speed to zero at the minimum gap, if the lead keeps its current accel."""
+  room = max(d_rel - (MIN_GAP_DIST + MIN_GAP_TIME * max(v_lead, 0.)), 0.5)
+  closing = -v_rel
+  return a_lead - closing * abs(closing) / (2 * room)
 
 
 def regen_request(decel):
@@ -79,9 +96,9 @@ def regen_floor(panda_floor, limit_kw, v_ego, mass_kg):
   return max(panda_floor, -REGEN_LIMIT_MARGIN * limit_kw * 1000. / (mass_kg * max(v_ego, 1.)))
 
 
-def regen_thresholds(floor, panda_floor):
+def regen_thresholds(floor, panda_floor, hybrid=False):
   """Brake flag thresholds: the friction brakes take over just past what regen can do."""
-  base = BRAKE_REGEN_DEEP if panda_floor == REGEN_PLAN_FLOOR else BRAKE_REGEN
+  base = BRAKE_REGEN_DEEP if panda_floor == REGEN_PLAN_FLOOR else BRAKE_REGEN_HYBRID if hybrid else BRAKE_REGEN
   if floor <= panda_floor:
     return base
   on = float(np.clip(floor - 0.05, base.on, BRAKE_STOCK.on))
@@ -123,6 +140,7 @@ class LongitudinalExt:
     self.regen_monitor = RegenShortfallMonitor()
     self.regen_short = False  # regen fell short in this braking event: stock floor until the event ends
     self.regen_capable = CP is not None and bool(CP.flags & FORD_FLAG_BP_HEV_CLUSTER_DATA)  # hybrid/EV: ICE has no regen
+    self.regen_hybrid = self.regen_capable and CP is not None and CP.carFingerprint not in REGEN_EV_CARS
     # the panda's gas floor is fixed at init: never go deeper than it
     self.deep_regen_allowed = CP_SP is not None and bool(CP_SP.safetyParam & FordSafetyFlagsBP.REGEN_BLEND)
     self.regen_mass_kg = FORD_REGEN_MASS_KG.get(CP.carFingerprint if CP is not None else None, FORD_REGEN_MASS_DEFAULT_KG)
@@ -138,7 +156,7 @@ class LongitudinalExt:
       self.regen_short = False
     if self.regen_short:
       floor = max(floor, MIN_GAS)
-    thresholds = regen_thresholds(floor, plan_floor)
+    thresholds = regen_thresholds(floor, plan_floor, self.regen_hybrid)
     if self.regen_short:  # once the brakes are in they stay in, so they don't pulse as they close the gap
       thresholds = thresholds._replace(off=BRAKE_STOCK.off)
     if accel_pitch > thresholds.off:
@@ -215,7 +233,10 @@ class LongitudinalExt:
           if lead_time_sec < 1.5:
             min_gas = max_gas = 0.0
         elif v_rel <= 0.1:  # pacing: capped gas
-          min_gas, max_gas = 0.0, 0.2 + accel_due_to_pitch
+          # 0.2 m/s^2 plus the slope, held at the floor of 0: on a downhill steeper than about 2 % 0.2 + slope goes
+          # below 0, and the clip below would then send that negative cap as the gas request
+          min_gas = 0.0
+          max_gas = max(min_gas, 0.2 + accel_due_to_pitch)
       else:
         # BP7 behavior, kept for the port: with no lead, accel is held at 0 (no braking) while BP
         # longitudinal applies (#16 follow-up)
@@ -224,9 +245,12 @@ class LongitudinalExt:
       bp_gas = float(np.clip(op_gas, min_gas, max_gas))
       bp_accel = float(np.clip(op_accel, min_accel, max_accel))
 
-      # dampen the initial brake hit unless a collision is close
-      if ttc_sec > 8.0 and lead_time_sec > 0.5:
-        bp_accel = float(np.clip(bp_accel, self.bp_accel_last - FOLLOWING_ACCEL_ROC, 999))
+      # dampen the initial brake hit unless a collision is close or coasting can't match the lead's speed in time;
+      # the ramp starts at 0 at most, so a wound-up positive request doesn't delay braking
+      coast_too_slow = (lead is not None and lead.dRel > 0 and
+                        required_decel(float(lead.dRel), v_rel, v_lead, float(lead.aLeadK)) < COAST_DECEL)
+      if ttc_sec > 8.0 and lead_time_sec > 0.5 and not coast_too_slow:
+        bp_accel = float(np.clip(bp_accel, min(self.bp_accel_last, 0.0) - FOLLOWING_ACCEL_ROC, 999))
 
       bp_brake_actuate = bp_accel < BRAKE_ACTUATE_TARGET
       bp_precharge_actuate = bp_accel < PRECHARGE_ACTUATE_TARGET
