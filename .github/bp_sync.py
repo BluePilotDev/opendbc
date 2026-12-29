@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""BluePilot: the nightly upstream sync (ford-op/bg-opendbc#18, ford-op/opendbc#136; the flow: BluePilotDev/bluepilot#699).
+"""BluePilot: the nightly upstream sync (ford-op/z-bg-opendbc-legacy#18, BluePilotDev/opendbc#136, BluePilotDev/bluepilot#699).
+The flow every BluePilot sync follows: https://github.com/BluePilotDev/bluepilot/blob/bp-dev/docs/contributing/syncs.md
 
 U = sunnypilot/opendbc master (fast-forwarded onto `master`), I = the `bp-opendbc` branch. The sync PR is always `master` into
 `bp-opendbc`. A conflict waits for a maintainer, who pushes a resolve to `sync/resolve-bp-opendbc` and opens a resolve PR; the
@@ -18,7 +19,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-REPO = os.environ.get("GITHUB_REPOSITORY", "ford-op/opendbc")
+REPO = os.environ.get("GITHUB_REPOSITORY", "BluePilotDev/opendbc")
 UPSTREAM_URL = "https://github.com/sunnypilot/opendbc.git"
 MIRROR, INTEGRATION, RESOLVE = "master", "bp-opendbc", "sync/resolve-bp-opendbc"
 # BluePilotDev/bluepilot's bpx sync keeps its step 1 PRs here: its pointer branch or its hand resolve into bp-full. Events in this
@@ -189,7 +190,7 @@ def pr_body(s: Summary) -> str:
     f"❌ **Merge commit only: never squash or rebase, and don't delete `{MIRROR}`.** The head is `{MIRROR}` itself; a squash or "
     + f"rebase leaves upstream's commits out of `{INTEGRATION}` and the job reopens this PR every night.",
     "", *[line for t in top for line in (t, "")],
-    f"Automated nightly sync of sunnypilot/opendbc `master` into `{INTEGRATION}` (ford-op/opendbc#136). "
+    f"Automated nightly sync of sunnypilot/opendbc `master` into `{INTEGRATION}` ({REPO}#136). "
     + f"Upstream `{s.base[:8]}..{s.up[:8]}`, {s.total} commits.",
     "", "| | Check | Result |", "|---|---|---|", *rows,
     *how,
@@ -208,7 +209,10 @@ def checks_mark(head: str, integration: str, since: str) -> str:
 
 
 def checks_record(body: str) -> tuple[str, str, str] | None:
-  m = CHECKS.search(body)
+  """The record upsert_pr() writes as the body's last line, and only there: the body also carries upstream's commit subjects and
+  file names, which could hold a forged one."""
+  lines = body.rstrip().splitlines()
+  m = CHECKS.fullmatch(lines[-1]) if lines else None
   return (m[1], m[2], "" if m[3] == "-" else m[3]) if m else None
 
 
@@ -288,6 +292,8 @@ def upsert_pr(head_ref: str, title: str, body: str, head: str, integration: str)
   pr = open_pr(head_ref)
   old = gh("pr", "view", pr, "-R", REPO, "--json", "body", "-q", ".body") if pr else ""
   since, rerun = checks_since(old, head, integration, now())
+  if pr and not checks_record(old):  # an open PR's record was edited away: which base its runs saw is unknown, so run again
+    since, rerun = now(), True
   body = f"{body.rstrip()}\n\n{checks_mark(head, integration, since)}\n"
   if not pr:
     return gh("pr", "create", "-R", REPO, "--head", head_ref, "--base", INTEGRATION, "--title", title, "--body", body).rsplit("/", 1)[-1]
@@ -304,7 +310,7 @@ def set_label(pr: str, label: str, on: bool) -> None:
   has = label in gh("pr", "view", pr, "-R", REPO, "--json", "labels", "-q", ".labels[].name").splitlines()
   if on and not has:
     gh("label", "create", label, "-R", REPO, "--force", "--color", "D93F0B",
-       "--description", "A sync PR that waits for a maintainer (ford-op/opendbc#136)")
+       "--description", f"A sync PR that waits for a maintainer ({REPO}#136)")
     who = [a.strip() for a in os.environ.get("SYNC_ASSIGNEES", "").split(",") if a.strip()]
     gh("pr", "edit", pr, "-R", REPO, "--add-label", label, *[a for w in who for a in ("--add-assignee", w)])
   elif has and not on:
@@ -615,7 +621,7 @@ def merge() -> int:
   # The job's own message: GitHub's default would add co-authors. Only the head the table describes.
   gh("pr", "merge", pr, "-R", REPO, "--merge", "--admin", "--match-head-commit", head,
      "--subject", f"Merge sunnypilot/opendbc master into {INTEGRATION} (#{pr})",
-     "--body", "Merged on green by the nightly sync job (ford-op/opendbc#136).")
+     "--body", f"Merged on green by the nightly sync job ({REPO}#136).")
   print(f"merged #{pr} at {head}")
   return 0
 
