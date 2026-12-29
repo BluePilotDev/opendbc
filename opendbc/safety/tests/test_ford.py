@@ -19,6 +19,7 @@ MSG_Steering_Data_FD1 = 0x083      # TX by OP, various driver switches and LKAS/
 MSG_ACCDATA = 0x186                # TX by OP, ACC controls
 MSG_ACCDATA_3 = 0x18A              # TX by OP, ACC/TJA user interface
 MSG_Lane_Assist_Data1 = 0x3CA      # TX by OP, Lane Keep Assist
+MSG_Lane_Assist_Data3_FD1 = 0x3CC  # RX from PSCM, its lane-centering status (CAN FD)
 MSG_LateralMotionControl = 0x3D3   # TX by OP, Lateral Control message
 MSG_LateralMotionControl2 = 0x3D6  # TX by OP, alternate Lateral Control message
 MSG_IPMA_Data = 0x3D8              # TX by OP, IPMA and LKAS user interface
@@ -918,7 +919,8 @@ class TestFordCANFDTronSafety(TestFordCANFDStockSafety):
     self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM)
 
   def test_rx_lengths(self):
-    # the RX checks only see a message at its own length; BrakeSnData_3 is one only with firmware control
+    # the RX checks only see a message at its own length; BrakeSnData_3 is one only with firmware control.
+    # BluePilot: the lane-centering status passes at both, SZ1C-14D003-AC sends it at 8 (test_ford_sixteen_byte.py)
     msgs = (self._speed_msg(0), self._speed_msg_2(0), self._yaw_rate_msg(0, 0),
             self._user_brake_msg(False), self._user_gas_msg(0), self._vehicle_moving_msg(0),
             self._acc_button_msg(Buttons.CANCEL, 0), self._lc_status_msg(1))
@@ -928,7 +930,8 @@ class TestFordCANFDTronSafety(TestFordCANFDStockSafety):
       self._reset_safety_hooks()
       for msg in msgs:
         self._rx(self._resized(msg, 8 if msg[0].data_len_code > 8 else 16) if msg is wrong else msg)
-      self.assertEqual(wrong is None, self.safety.safety_config_valid(), wrong and hex(wrong[0].addr))
+      valid = wrong is None or wrong[0].addr == MSG_Lane_Assist_Data3_FD1
+      self.assertEqual(valid, self.safety.safety_config_valid(), wrong and hex(wrong[0].addr))
 
   def test_mads_lateral_without_cruise(self):
     # MADS: the TJA button or ACC main allows the 16-byte lane messages with cruise off, and only when MADS is enabled
