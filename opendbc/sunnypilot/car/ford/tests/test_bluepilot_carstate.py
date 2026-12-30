@@ -8,7 +8,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.ford.carstate import CarState
 from opendbc.car.ford.interface import CarInterface
 from opendbc.car.ford.values import CAR, DBC
-from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import (CarStateExt, FORD_FLAG_BP_HEV_BATTERY_DATA,
+from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import (CarStateExt, FORD_FLAG_BP_CHARGING_DATA, FORD_FLAG_BP_HEV_BATTERY_DATA,
                                                                 FORD_FLAG_BP_HEV_CLUSTER_DATA)
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -116,6 +116,24 @@ class TestCarStateExt(unittest.TestCase):
         self.assertEqual((bp["hybridBattery"]["thermalDataAvailable"], bp["hybridBattery"]["packTempC"], bp["hybridBattery"]["coolantTempC"]),
                          (True, 31.5, 24.0))
 
+  def test_lightning_regen_limit_follows_the_wheel_torque_limit(self):
+    car = CAR.FORD_F_150_LIGHTNING_MK1
+    CP, CS = _car_state(car, (0x365,))
+    parsers = CS.get_can_parsers(CP, structs.CarParamsSP())
+    pt = parsers[Bus.pt].bus
+    packer = CANPacker(DBC[car][Bus.pt])
+    CS.update(parsers)
+    self.assertEqual(CS.bp.regen_power_limit_kw, 0.0)  # nothing received: no regen
+    msgs = [packer.make_can_msg("BrakeSysFeatures", pt, {"Veh_V_ActlBrk": 108}),
+            packer.make_can_msg("VehicleOperatingModes", pt, {"PrplWhlRgenMn_Tq_Actl": -1310})]
+    for p in parsers.values():
+      p.update([(1, msgs)])
+    ret, _ = CS.update(parsers)
+    self.assertAlmostEqual(CS.bp.regen_power_limit_kw, 1310 / 0.39 * ret.vEgo / 1000, delta=0.5)
+    for _ in range(101):  # the message stops: its last value must not be used
+      CS.update(parsers)
+    self.assertEqual(CS.bp.regen_power_limit_kw, 0.0)
+
   def test_pack_sensor_fault_and_unknown_codes_read_as_unavailable(self):
     for raw in (1022, 1023):  # BattTrac_Te_Actl "Unknown" and "Fault"
       with self.subTest(raw=raw):
@@ -128,6 +146,34 @@ class TestCarStateExt(unittest.TestCase):
           p.update([(0, msgs)])
         CS.update(parsers)
         self.assertFalse(CS.bp.car_state_bp["hybridBattery"]["thermalDataAvailable"])
+
+  def test_a_pack_limit_that_stops_arriving_reads_as_no_regen(self):
+    CP, CS = _car_state(CAR.FORD_MUSTANG_MACH_E_MK1, (0x365, 0x07B, 0x24D))
+    self.assertTrue(CP.flags & FORD_FLAG_BP_CHARGING_DATA)
+    parsers = CS.get_can_parsers(CP, structs.CarParamsSP())
+    packer = CANPacker(DBC[CAR.FORD_MUSTANG_MACH_E_MK1][Bus.pt])
+    msg = packer.make_can_msg("Battery_Traction_5_FD1", parsers[Bus.pt].bus, {"BattTrac2_Pw_ChrgInst": 100000})
+    for p in parsers.values():
+      p.update([(1, [msg])])
+    CS.update(parsers)
+    self.assertGreater(CS.bp.regen_power_limit_kw, 0.0)
+    for _ in range(101):  # the message stops: its last value must not be used
+      CS.update(parsers)
+    self.assertEqual(CS.bp.regen_power_limit_kw, 0.0)
+
+  def test_one_pedal_drive_is_read_and_expires(self):
+    CP, CS = _car_state(CAR.FORD_MUSTANG_MACH_E_MK1, (0x365, 0x07B, 0x24D))
+    parsers = CS.get_can_parsers(CP, structs.CarParamsSP())
+    packer = CANPacker(DBC[CAR.FORD_MUSTANG_MACH_E_MK1][Bus.pt])
+    for t, on in enumerate((0, 1), start=1):
+      msg = packer.make_can_msg("HEV_Powertrain_Data6", parsers[Bus.pt].bus, {"OnePdlDrv_B_Stat": on})
+      for p in parsers.values():
+        p.update([(t, [msg])])
+      CS.update(parsers)
+      self.assertEqual(CS.bp.one_pedal_drive, bool(on))
+    for _ in range(301):  # the message stops: unknown is off
+      CS.update(parsers)
+    self.assertFalse(CS.bp.one_pedal_drive)
 
   def test_optional_messages_never_required(self):
     # a car without the hybrid, lamp or sign recognition messages keeps CAN validity, CAN and CAN FD alike

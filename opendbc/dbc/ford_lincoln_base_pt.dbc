@@ -2047,6 +2047,7 @@ BO_ 602 HEV_Powertrain_Data: 8 PCM_HEV
 
 BO_ 1152 HEV_Powertrain_Data6: 8 PCM_HEV
  SG_ BattTracDiagClr_B_Stat : 2|1@0+ (1,0) [0|1] "SED"  GWM
+ SG_ OnePdlDrv_B_Stat : 3|1@0+ (1,0) [0|1] "SED"  GWM
  SG_ EngTeHi_B_Actl : 5|1@0+ (1,0) [0|1] "SED"  SOBDMC_HPCM_FD1,GWM
  SG_ DcdcOn_B_Rq : 6|1@0+ (1,0) [0|1] "SED"  GWM
  SG_ ULoBattSpprtSustn_B_Rq : 7|1@0+ (1,0) [0|1] "SED"  SOBDMC_HPCM_FD1,GWM
