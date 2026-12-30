@@ -95,7 +95,7 @@ class CarController(CarControllerBase):
     # BluePilot (bp-full): upstream's where the status isn't read; elsewhere openpilot's own from the frame it starts
     # sending one, ahead of that frame's steering message (lka_ext.py)
     lka_sends = self.bp_lka.update(CC, CS, self.packer, self.CAN, (self.frame % CarControllerParams.LKA_STEP) == 0)
-    # BluePilot (bp-full): on TRON, the turn request holds the blinker through openpilot's lane change (turn_request.py)
+    # BluePilot (bp-full): on TRON and the Lightning, the turn request holds the blinker through openpilot's lane change (turn_request.py)
     lka_turn_request = turn_request.turn_request(self.CP, CC, CC_SP)
     lka_sends = [turn_request.with_turn_request(msg, lka_turn_request) for msg in lka_sends]
     # BluePilot: BluePilot's own lateral (classic) tells the panda in that frame whether angle mode is engaged
