@@ -251,12 +251,9 @@ class CarStateExt:
                    socMinPerc=0.0, socMaxPerc=0.0, socActual=0.0,
                    packTempC=0.0, coolantTempC=0.0, thermalDataAvailable=False)
 
-    # brake lights: the body control module's lamp status
+    # brake lights: the body control module's lamp status. The screen turns red on this to tell the driver their brake
+    # lights are on, so report only the lamps: never infer them from a brake request, the pedal or deceleration.
     lights_on = bool(cp.vl["BCM_Lamp_Stat_FD1"]["StopLghtOn_B_Stat"])
-    # openpilot longitudinal braking also lights them
-    if self.CP.openpilotLongitudinalControl:
-      acc = cp_cam.vl["ACCDATA"]
-      lights_on = lights_on or acc["AccBrkPrchg_B_Rq"] == 1 or acc["AccBrkDecel_B_Rq"] == 1
     lights = dict(dataAvailable=True, brakeLightsOn=lights_on)
 
     if self.CP.flags & FORD_FLAG_BP_HEV_CLUSTER_DATA:
