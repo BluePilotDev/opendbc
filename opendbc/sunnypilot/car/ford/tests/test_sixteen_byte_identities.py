@@ -112,11 +112,11 @@ class TestSixteenByteIdentities(unittest.TestCase):
         bus0 = {Ecu.eps: "RL14-14D003-AC", Ecu.fwdRadar: "SL1T-14D049-AA", Ecu.fwdCamera: camera}
         self.assertEqual(match_fw_to_car(car_fw(bus0, {**bus0, Ecu.abs: "TL1C-2D053-AB"}), VIN_UNKNOWN, log=False)[1], set())
 
-  def test_no_vin_fallback_for_them(self):
-    # the VIN fallback has no 2024-26 F-150 and no 2025-26 Explorer: a car whose firmware matches nothing stays unrecognized
-    for vin in ("1FTFW3L51SKXXXXXX", "1FMUK8KH9SGXXXXXX", "1FMWK8GC7TGXXXXXX", "5LM5J9XC2SGXXXXXX"):
+  def test_vin_fallback_selects_them(self):
+    for vin, platform in (("1FTFW3L51SKXXXXXX", F150_16), ("1FMUK8KH9SGXXXXXX", EXPLORER_16),
+                          ("1FMWK8GC7TGXXXXXX", EXPLORER_16), ("5LM5J9XC2SGXXXXXX", EXPLORER_16)):
       with self.subTest(vin=vin):
-        self.assertEqual(match_vin_to_car(vin), set())
+        self.assertEqual(match_vin_to_car(vin), {platform})
 
 
 if __name__ == "__main__":
