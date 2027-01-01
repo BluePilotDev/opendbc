@@ -16,7 +16,7 @@ from opendbc.car.ford.fordcan import CanBus
 from opendbc.car.ford.values import FordFlags, FordSafetyFlags
 from opendbc.sunnypilot.car.ford.bluepilot.carstate_ext import (FORD_FLAG_BP_CHARGING_DATA, FORD_FLAG_BP_HEV_BATTERY_DATA,
                                                                 FORD_FLAG_BP_HEV_CLUSTER_DATA)
-from opendbc.sunnypilot.car.ford.bluepilot.values_bp import FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M, FordSafetyFlagsBP
+from opendbc.sunnypilot.car.ford.bluepilot.values_bp import FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M, ONE_PEDAL_AUTO_CARS, FordSafetyFlagsBP
 
 # Safety param bit (ford.h): restrict a CAN Ford to the stock TX set (no ACCDATA), so the car's
 # own ACC runs. Upstream's CAN Ford always gets the longitudinal set, so the bit is BluePilot's
@@ -60,6 +60,12 @@ def apply_regen_safety_param(CP: structs.CarParams, CP_SP: structs.CarParamsSP, 
   if (CP.brand == "ford" and CP.flags & FORD_FLAG_BP_CHARGING_DATA and CP.carFingerprint not in FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M
       and int(params_dict.get("BPLongRegenBlend", 0) or 0) == 1):
     CP_SP.safetyParam |= FordSafetyFlagsBP.REGEN_BLEND
+
+
+def apply_one_pedal_safety_param(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  if (CP.brand == "ford" and CP.carFingerprint in ONE_PEDAL_AUTO_CARS and CP.openpilotLongitudinalControl
+      and int(params_dict.get("BPAutoOnePedal", 0) or 0) == 1):
+    CP_SP.safetyParam |= FordSafetyFlagsBP.ONE_PEDAL_AUTO
 
 
 def apply_status_417_safety_param(CP: structs.CarParams) -> None:

@@ -19,7 +19,7 @@ from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.ford.values import CAR, DBC, FordFlags
 from opendbc.sunnypilot.car.ford.bluepilot.gps_ext import NAV_MESSAGES as GPS_NAV_MESSAGES, car_state_bp_gps
-from opendbc.sunnypilot.car.ford.bluepilot.values_bp import FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M
+from opendbc.sunnypilot.car.ford.bluepilot.values_bp import FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M, ONE_PEDAL_AUTO_CARS
 
 ButtonType = structs.CarState.ButtonEvent.Type
 TransmissionType = structs.CarParams.TransmissionType
@@ -93,6 +93,10 @@ def can_messages(CP) -> tuple[list, list]:
     pt.append(("HEV_Powertrain_Data6", float('nan')))  # 1-Pedal Drive state
   if CP.carFingerprint in FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M:
     pt.append(("VehicleOperatingModes", float('nan')))
+  if CP.carFingerprint in ONE_PEDAL_AUTO_CARS:
+    pt.append(("APIM_Data_FD1", float('nan')))  # the 1-Pedal Drive toggle request
+    if not CP.flags & FORD_FLAG_BP_CHARGING_DATA:
+      pt.append(("HEV_Powertrain_Data6", float('nan')))
   if CP.flags & FORD_FLAG_BP_HEV_BATTERY_DATA:
     pt += [(m, float('nan')) for m in ("Battery_Traction_1_FD1", "Battery_Traction_3_FD1", "Battery_Traction_4_FD1", "MtrTracData_1_FD1")]
   # the posted limit: optional on every Ford (BP7 required it on CAN FD, so a CAN FD Ford without sign recognition lost CAN validity)
@@ -133,6 +137,11 @@ class CarStateExt:
     self.lane_change_disp_stock: dict | None = None  # the camera's last 0x4D6 frame, once one has arrived
     self.regen_power_limit_kw = None  # what the pack will take now; None when the car doesn't say
     self.one_pedal_drive = False  # the driver's 1-Pedal Drive setting; False when unknown
+    # for one_pedal_ext: the state (None when unknown), this update's APIM_Data_FD1 frame, and a screen tap in it
+    self.one_pedal_state: bool | None = None
+    self.one_pedal_fresh = False
+    self.apim_frame: dict[str, float] | None = None
+    self.apim_tapped = False
     # The host sets this once its cereal has CarStateBP.illumination. Until then the field stays out of car_state_bp:
     # a host without it fails to publish carStateBP on a key it doesn't know (this repo's pin can move ahead of the host).
     self.publish_illumination = False
@@ -153,17 +162,31 @@ class CarStateExt:
     if self.CP.flags & FORD_FLAG_BP_CHARGING_DATA:
       fresh = self._fresh(cp, "Battery_Traction_5_FD1", "BattTrac2_Pw_ChrgInst")  # a limit that stopped arriving is 0: no regen
       self.regen_power_limit_kw = cp.vl["Battery_Traction_5_FD1"]["BattTrac2_Pw_ChrgInst"] / 1000.0 if fresh else 0.0
-      self.one_pedal_drive = (self._fresh(cp, "HEV_Powertrain_Data6", "OnePdlDrv_B_Stat", ONE_PEDAL_STALE_FRAMES) and
+      self.one_pedal_fresh = self._fresh(cp, "HEV_Powertrain_Data6", "OnePdlDrv_B_Stat", ONE_PEDAL_STALE_FRAMES)
+      self.one_pedal_drive = (self.one_pedal_fresh and
                               cp.vl["HEV_Powertrain_Data6"]["OnePdlDrv_B_Stat"] == 1)
     elif self.CP.carFingerprint in FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M:
       fresh = self._fresh(cp, "VehicleOperatingModes", "PrplWhlRgenMn_Tq_Actl")
       torque = max(-cp.vl["VehicleOperatingModes"]["PrplWhlRgenMn_Tq_Actl"], 0.0) if fresh else 0.0
       radius = FORD_REGEN_TORQUE_LIMIT_WHEEL_RADIUS_M[self.CP.carFingerprint]
       self.regen_power_limit_kw = torque / radius * max(ret.vEgo, 1.0) / 1000.0
+    if self.CP.carFingerprint in ONE_PEDAL_AUTO_CARS:
+      self.update_one_pedal(cp)
     if self.publish_illumination:
       self.car_state_bp["illumination"] = self.illumination(cp)
     if self.CP.flags & FordFlags.CANFD and cp_cam.ts_nanos["LaneChange_Disp"]["LaneChgStat_D_Dsply"] > 0:
       self.lane_change_disp_stock = dict(cp_cam.vl["LaneChange_Disp"])
+
+  def update_one_pedal(self, cp) -> None:
+    status = cp.vl["HEV_Powertrain_Data6"]
+    if not self.CP.flags & FORD_FLAG_BP_CHARGING_DATA:  # else its age is already tracked above
+      self.one_pedal_fresh = self._fresh(cp, "HEV_Powertrain_Data6", "OnePdlDrv_B_Stat", ONE_PEDAL_STALE_FRAMES)
+    # an all-zero message is the PCM not ready, not "off" (its other flags are set when it is off)
+    ready = any(v != (-100 if k == "VehElEff_No_Avg" else 0) for k, v in status.items())
+    self.one_pedal_state = bool(status["OnePdlDrv_B_Stat"]) if self.one_pedal_fresh and ready else None
+    taps = cp.vl_all["APIM_Data_FD1"]["OnePdlDrv_B_RqTgl"]
+    self.apim_frame = dict(cp.vl["APIM_Data_FD1"]) if len(taps) else None
+    self.apim_tapped = any(taps)
 
   def camera_aeb_torque_cut(self, cp_cam) -> bool:
     """A missing camera message leaves the last torque-cut request in the parser."""
