@@ -11,6 +11,7 @@ from opendbc.bluepilot_lateral.can.fordcan_ext import with_angle_mode_bits  # Bl
 from opendbc.sunnypilot.car.ford.bluepilot import fordcan_ext  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.bluepilot.longitudinal_ext import LongitudinalExt  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.bluepilot.icbm import IcbmExt  # BluePilot (bp-full)
+from opendbc.sunnypilot.car.ford.bluepilot.one_pedal_ext import OnePedalExt  # BluePilot
 from opendbc.sunnypilot.car.ford.bluepilot.hud_ext import HudExt  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.bluepilot.lka_ext import LkaExt  # BluePilot (bp-full)
 from opendbc.sunnypilot.car.ford.bluepilot import turn_request  # BluePilot (bp-full)
@@ -49,6 +50,7 @@ class CarController(CarControllerBase):
     self.bp = BluePilotLateral(CP, CP_SP, self.packer, self.CAN)  # BluePilot
     self.bp_long = LongitudinalExt(CP, CP_SP)  # BluePilot (bp-full)
     self.bp_icbm = IcbmExt()  # BluePilot (bp-full)
+    self.bp_one_pedal = OnePedalExt(CP_SP)  # BluePilot
     self.bp_hud = HudExt(CP)  # BluePilot (bp-full)
     self.bp_lka = LkaExt(CP)  # BluePilot (bp-full): Ford's own lane keeping while openpilot isn't steering
 
@@ -89,6 +91,7 @@ class CarController(CarControllerBase):
           and (self.frame % CarControllerParams.TJA_PRESS_STEP) < CarControllerParams.TJA_PRESS_FRAMES):
       can_sends.append(fordcan.create_button_msg(self.packer, self.CAN.camera, CS.buttons_stock_values, tja_toggle=True))
     can_sends.extend(self.bp_icbm.update(CC_SP, CS, self.packer, self.CAN, self.frame))  # BluePilot (bp-full): ICBM set-speed presses
+    can_sends.extend(self.bp_one_pedal.update(CC, CS, self.packer, self.CAN, self.frame))  # BluePilot
     can_sends.extend(CS.bp_mads_main_off.update_controller(CC, CC_SP, CS, self.packer, self.CAN, self.frame))  # BluePilot (bp-full): TRON main ends MADS
 
     # send lka msg at 33Hz

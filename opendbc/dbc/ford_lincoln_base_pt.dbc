@@ -886,6 +886,10 @@ BO_ 774 SmartChargingData_ECG_1: 8 GWM
  SG_ ScLocDelete_B_RqCld : 7|1@0+ (1,0) [0|1] "SED" Vector__XXX
 
 BO_ 811 APIM_Data_FD1: 8 GWM
+ SG_ BpApimByte2 : 23|8@0+ (1,0) [0|255] "" Vector__XXX
+ SG_ OnePdlDrv_B_RqTgl : 48|1@0+ (1,0) [0|1] "" Vector__XXX
+ SG_ BpApimByte6 : 55|7@0+ (1,0) [0|127] "" Vector__XXX
+ SG_ BpApimByte7Lo : 59|4@0+ (1,0) [0|15] "" Vector__XXX
  SG_ DistToStopover_L_Actl : 31|16@0+ (0.1,0) [0|6553.4] "kilometer" Vector__XXX
  SG_ StopoverType_D_Stat : 47|3@0+ (1,0) [0|0] "SED" Vector__XXX
  SG_ ExtLghtDsply_D_Stat : 7|3@0+ (1,0) [0|7] "SED" Vector__XXX

@@ -22,6 +22,7 @@
 #define FORD_Lane_Assist_Data3_FD1 0x3CCU   // RX from PSCM, its lane-centering status (CAN FD)
 #define FORD_TrailerAid_Data2      0x417U   // RX from PSCM, its lane-centering status (the 2020-24 Explorer's programs)
 #define FORD_LaneChange_Disp       0x4D6U   // BluePilot: TX by OP, CAN FD cluster lane-change display
+#define FORD_APIM_Data_FD1         0x32BU   // BluePilot: TX by OP, the 1-Pedal Drive toggle request
 
 // CAN bus numbers.
 #define FORD_MAIN_BUS 0U
@@ -145,6 +146,8 @@ static void ford_lka_hold(bool lat_active) {
 
 // BluePilot: regen coasting (SP param bit 14), set in ford_init: propulsion requests may go down to -1.6 m/s^2
 static bool ford_bp_regen_blend = false;
+// BluePilot: 1-Pedal Drive while engaged (SP param bit 13), set in ford_init
+static bool ford_bp_one_pedal = false;
 // End BluePilot
 
 static bool ford_fwd_hook(int bus_num, int addr) {
@@ -318,6 +321,14 @@ static bool ford_tx_hook(const CANPacket_t *msg) {
     bool violation = accel_violation || gas_violation || gas_pred_violation || cmbb_deny || brake_violation;
 
     if (violation) {
+      tx = false;
+    }
+  }
+
+  // BluePilot: the 1-Pedal Drive toggle. Not tied to controls_allowed: it is turned back off after disengaging.
+  // No lighting requests (bytes 0-1), and nothing in byte 6 but the request bit
+  if (msg->addr == FORD_APIM_Data_FD1) {
+    if (!ford_bp_one_pedal || (msg->data[0] != 0U) || (msg->data[1] != 0U) || ((msg->data[6] & 0xFEU) != 0xFCU)) {
       tx = false;
     }
   }
@@ -518,6 +529,7 @@ static safety_config ford_init(uint16_t param) {
     FORD_COMMON_TX_MSGS
     {FORD_ACCDATA, 0, 8, .check_relay = true},
     {FORD_LateralMotionControl2, 0, 8, .check_relay = true},
+    {FORD_APIM_Data_FD1, 0, 8, .check_relay = false},  // BluePilot: the car's own keeps coming
   };
 
   // BluePilot: the same with the cluster lane-change display (BluePilot's lane-change display bit)
@@ -526,6 +538,7 @@ static safety_config ford_init(uint16_t param) {
     {FORD_ACCDATA, 0, 8, .check_relay = true},
     {FORD_LateralMotionControl2, 0, 8, .check_relay = true},
     {FORD_LaneChange_Disp, 0, 8, .check_relay = true},
+    {FORD_APIM_Data_FD1, 0, 8, .check_relay = false},  // BluePilot: the car's own keeps coming
   };
 
   // the 16-byte Fords (TRON): these are 16 bytes with the DBC payload in bytes 0-7, only Yaw_Data_FD1 and Steering_Data_FD1
@@ -633,6 +646,9 @@ static safety_config ford_init(uint16_t param) {
   // BluePilot: regen coasting
   const uint16_t FORD_PARAM_BP_REGEN_BLEND = 0x4000U;
   ford_bp_regen_blend = GET_FLAG(safety_setup.current_safety_param_sp, FORD_PARAM_BP_REGEN_BLEND);
+  // BluePilot: 1-Pedal Drive while engaged
+  const uint16_t FORD_PARAM_BP_ONE_PEDAL = 0x2000U;
+  ford_bp_one_pedal = GET_FLAG(safety_setup.current_safety_param_sp, FORD_PARAM_BP_ONE_PEDAL);
   // End BluePilot
 
   // BluePilot: its startup bits (which check runs; BluePilot's own lateral's pinion source): the pinion RX check applies
