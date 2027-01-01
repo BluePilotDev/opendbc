@@ -141,7 +141,7 @@ class CAR(Platforms):
     [FordCarDocs("Ford Bronco Sport 2021-24")],
     CarSpecs(wheelbase=2.67, steerRatio=17.7),
   )
-  # BluePilot: chosen in the vehicle list only (no FW fingerprints yet). TRON, as the F-150 2024-26: steered
+  # BluePilot: vehicle list or VIN only (no FW fingerprints yet). TRON, as the F-150 2024-26: steered
   # only with the camera's 0x3D6 at 16 bytes, dashcam otherwise (interface.py); the steering module's row by its exact
   # part numbers, the fallback without one. Wheelbase 2668 mm and ratio 16.2 are RZ1C-14D007-AAF's (the 2025 row's data
   # file; As-Built 2670 mm)
@@ -194,7 +194,7 @@ class CAR(Platforms):
     [FordCarDocs("Ford Expedition 2022-24", "Co-Pilot360 Assist 2.0", hybrid=False)],
     CarSpecs(wheelbase=3.69, steerRatio=17.0),
   )
-  # BluePilot: chosen in the vehicle list only, as FORD_BRONCO_SPORT_MK1_5. Its module is RL14-14D003-AC, the F-150
+  # BluePilot: vehicle list or VIN only, as FORD_BRONCO_SPORT_MK1_5. Its module is RL14-14D003-AC, the F-150
   # 2024-26's, with its own data files (RL14-14D007-AE, -EE, -GE), so it has no row yet. Wheelbase 3109 mm is two cars'
   # As-Built (an Expedition and a Navigator); the ratio is FORD_EXPEDITION_MK4's (learnt on the car). The name is
   # bp-7.1-tron's, so a selection made there carries over
@@ -222,7 +222,7 @@ class CAR(Platforms):
     [FordCarDocs("Ford F-150 Lightning 2022-25", "Co-Pilot360 Assist 2.0")],  # BluePilot (bp-full): BP7's years
     CarSpecs(wheelbase=3.70, steerRatio=16.9),
   )
-  # BluePilot: chosen in the vehicle list only, as FORD_BRONCO_SPORT_MK1_5. Its modules (PC3C-14D003-BG, -BH) are on the
+  # BluePilot: vehicle list or VIN only, as FORD_BRONCO_SPORT_MK1_5. Its modules (PC3C-14D003-BG, -BH) are on the
   # fallback. Wheelbase 4.06 m is a crew cab short bed's (3.5-4.8 m by cab and bed; no data file read for it); the ratio
   # is a start value, learnt on the car
   FORD_F_SUPER_DUTY_MK5 = FordCANFDPlatformConfig(
@@ -242,7 +242,7 @@ class CAR(Platforms):
     ],
     CarSpecs(wheelbase=3.076, steerRatio=17.0),
   )
-  # BluePilot: chosen in the vehicle list only, as FORD_BRONCO_SPORT_MK1_5. Its module (SZ1C-14D003-AE) is on the
+  # BluePilot: vehicle list or VIN only, as FORD_BRONCO_SPORT_MK1_5. Its module (SZ1C-14D003-AE) is on the
   # fallback. Wheelbase 3076 mm is a 2025 truck's As-Built, as FORD_MAVERICK_MK1's; the ratio is FORD_MAVERICK_MK1's
   FORD_MAVERICK_MK1_5 = FordCANFDPlatformConfig(
     [FordCarDocs("Ford Maverick 2025-26", "Co-Pilot360 Assist", hybrid=True)],
@@ -258,7 +258,7 @@ class CAR(Platforms):
     [FordCarDocs("Ford Mustang Mach-E 2021-24", "All", setup_video="https://www.youtube.com/watch?v=AR4_eTF3b_A")],
     CarSpecs(wheelbase=2.984, steerRatio=17.0),  # TODO: check steer ratio
   )
-  # BluePilot: chosen in the vehicle list only, as FORD_BRONCO_SPORT_MK1_5. Wheelbase 2984 mm and ratio 14.6 are
+  # BluePilot: vehicle list or VIN only, as FORD_BRONCO_SPORT_MK1_5. Wheelbase 2984 mm and ratio 14.6 are
   # SJ9C-14D007-AAF's and -ABG's (the 2025 row's data files)
   FORD_MUSTANG_MACH_E_MK1_5 = FordCANFDPlatformConfig(
     [FordCarDocs("Ford Mustang Mach-E 2025-26", "All")],
@@ -266,7 +266,7 @@ class CAR(Platforms):
     {Bus.pt: 'ford_lincoln_base_pt_tron_generated'},
     flags=FordFlags.TRON,
   )
-  # BluePilot: chosen in the vehicle list only, as FORD_BRONCO_SPORT_MK1_5. The 2024 row (PR3C-14D003-AD) has path
+  # BluePilot: vehicle list or VIN only, as FORD_BRONCO_SPORT_MK1_5. The 2024 row (PR3C-14D003-AD) has path
   # angle, never driven; the 2025 row (SR3C-14D003-AA) is curvature only. Wheelbase 2720 mm and ratio 15.5 are SR3C's
   # tables
   FORD_MUSTANG_MK7 = FordCANFDPlatformConfig(
@@ -279,7 +279,7 @@ class CAR(Platforms):
     [FordCarDocs("Ford Ranger 2024", "Adaptive Cruise Control with Lane Centering", setup_video="https://www.youtube.com/watch?v=2oJlXCKYOy0")],
     CarSpecs(wheelbase=3.27, steerRatio=17.0),
   )
-  # BluePilot: chosen in the vehicle list only, as FORD_BRONCO_SPORT_MK1_5. No module of it read (the 2024 Transit's
+  # BluePilot: vehicle list or VIN only, as FORD_BRONCO_SPORT_MK1_5. No module of it read (the 2024 Transit's
   # KK21-14D003-AM takes no lane centering at all: Not supported). Wheelbase 3.76 m is the 148 in medium wheelbase's;
   # the ratio is a start value
   FORD_TRANSIT_MK4_5 = FordCANFDPlatformConfig(

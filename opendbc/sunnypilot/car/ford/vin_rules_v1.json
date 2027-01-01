@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "revision": 1,
+  "revision": 2,
   "vds_groups": {
     "f150": ["F1C", "F1E", "W1C", "W1E", "X1C", "X1E", "W1R", "W1P", "W1S", "W1T", "W1B", "W3L", "W5L", "W7L"],
     "mach_e": ["K1R", "K1S", "K2S", "K3R", "K3S", "K4S"]
@@ -65,6 +65,52 @@
       "wmis": ["1FT"],
       "vds": ["ER4"],
       "model_years": ["R"]
+    },
+    "FORD_BRONCO_SPORT_MK1_5": {
+      "wmis": ["3FM"],
+      "vds": ["CR9"],
+      "model_years": ["S", "T"]
+    },
+    "FORD_EXPLORER_MK6_5": {
+      "wmis": ["1FM", "5LM"],
+      "vds": ["UK8", "WK8", "5J6", "5J9"],
+      "model_years": ["S", "T"]
+    },
+    "FORD_EXPEDITION_MK5_5": {
+      "wmis": ["1FM", "5LM"],
+      "vds": ["JU1", "JU2", "JK1", "JJ2"],
+      "model_years": ["S", "T"]
+    },
+    "FORD_F_150_MK14_5": {
+      "wmis": ["1FT"],
+      "vds": ["@f150", "W1L", "W4L"],
+      "model_years": ["R", "S", "T"],
+      "pos8_not_in": ["@f150_electric"]
+    },
+    "FORD_F_SUPER_DUTY_MK5": {
+      "wmis": ["1FT"],
+      "vds": ["7W2", "8W3", "8W4"],
+      "model_years": ["P", "R", "S", "T"]
+    },
+    "FORD_MAVERICK_MK1_5": {
+      "wmis": ["3FT"],
+      "vds": ["TW8"],
+      "model_years": ["S", "T"]
+    },
+    "FORD_MUSTANG_MACH_E_MK1_5": {
+      "wmis": ["3FM"],
+      "vds": ["@mach_e"],
+      "model_years": ["S", "T"]
+    },
+    "FORD_MUSTANG_MK7": {
+      "wmis": ["1FA"],
+      "vds": ["6P8"],
+      "model_years": ["R", "S", "T"]
+    },
+    "FORD_TRANSIT_MK4_5": {
+      "wmis": ["1FT"],
+      "vds": ["BR1", "BR2"],
+      "model_years": ["S", "T"]
     }
   }
 }

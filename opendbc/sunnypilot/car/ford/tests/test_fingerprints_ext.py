@@ -32,7 +32,7 @@ VIN_CASES = [
   ('1FT6W1BK8RGXXXXXX', CAR.FORD_F_150_LIGHTNING_MK1),  # 2024 Lightning Pro, SR
   ('1FT6W7LM8SGXXXXXX', CAR.FORD_F_150_LIGHTNING_MK1),  # 2025 Lightning Platinum, ER fleet
 
-  ('1FT6W3LC8SWXXXXXX', None),                          # 2025 gas F-150, same series, non-electric position 8
+  ('1FT6W3LC8SWXXXXXX', CAR.FORD_F_150_MK14_5),         # 2025 gas F-150, same series, non-electric position 8
   ('1FTBW3XKXPKXXXXXX', None),                          # 2023 E-Transit, series W3X, shares the old BEV code K
   ('1FT6W3XK8SWXXXXXX', None),                          # E-Transit-shaped 2024-25 VIN, series W3X, new BEV code K
   ('1FT6F4H78SWXXXXXX', None),                          # illustrative non-F-150 series (not a verified real code)
