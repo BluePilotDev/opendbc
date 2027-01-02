@@ -35,19 +35,40 @@ class TestFordSixteenByteMode(unittest.TestCase):
     addr, dat, bus = self.packer.make_can_msg(name, 0, values or {})
     return libsafety_py.make_CANPacket(addr, bus, bytes(dat[:8]).ljust(length, b"\x00"))
 
-  def _receive_bus(self, skip: str = ""):
+  def _receive_bus(self, skip: str = "", lane_status_length: int = 16):
     for name in SIXTEEN:
       if name == skip:
         continue
       values = {"Veh_V_ActlBrk": 72., "VehVActlBrk_D_Qf": 3} if name == "BrakeSysFeatures" else \
                {"Veh_V_ActlEng": 72., "VehVActlEng_D_Qf": 3} if name == "EngVehicleSpThrottle2" else {}
-      self.safety.safety_rx_hook(self._msg(name, 16, values))
+      length = lane_status_length if name == "Lane_Assist_Data3_FD1" else 16
+      self.safety.safety_rx_hook(self._msg(name, length, values))
     for name in EIGHT:
       self.safety.safety_rx_hook(self._msg(name, 8, {"VehYawWActl_D_Qf": 3} if name == "Yaw_Data_FD1" else {}))
 
   def test_the_16_byte_receive_checks_are_valid(self):
     self._receive_bus()
     self.assertTrue(self.safety.safety_config_valid())
+
+  def test_the_lane_centering_status_is_required_at_8_or_16_bytes(self):
+    # the steering module SZ1C-14D003-AC sends 0x3CC at 8 bytes and the rest of the 16-byte bus at 16; without the status,
+    # or at any other length, the checks stay invalid
+    for length, valid in ((16, True), (8, True), (12, False)):
+      with self.subTest(length=length):
+        self._start(0)
+        self._receive_bus(skip="Lane_Assist_Data3_FD1")
+        self.assertFalse(self.safety.safety_config_valid())
+        self._receive_bus(lane_status_length=length)
+        self.assertEqual(valid, self.safety.safety_config_valid())
+
+  def test_an_8_byte_lane_centering_status_still_times_out(self):
+    self._receive_bus(lane_status_length=8)
+    self.safety.safety_tick()
+    self.assertTrue(self.safety.safety_config_valid())
+    self.safety.set_timer(2_000_000)
+    self._receive_bus(skip="Lane_Assist_Data3_FD1")
+    self.safety.safety_tick()
+    self.assertFalse(self.safety.safety_config_valid())
 
   def test_0x077_is_a_receive_check_only_with_firmware_control(self):
     # BluePilot: the brake module's compensated yaw rate (BrakeSnData_3, 0x077) is required, at 16 bytes, only with

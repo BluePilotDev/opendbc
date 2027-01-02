@@ -531,8 +531,9 @@ static safety_config ford_init(uint16_t param) {
   // the 16-byte Fords (TRON): these are 16 bytes with the DBC payload in bytes 0-7, only Yaw_Data_FD1 and Steering_Data_FD1
   // are still 8 bytes (each length in the steering modules' CAN-interface records, RL14-14D003-AC, V1MC-14D003-AA and
   // R1MC-14D003-AH, and the 2025 Explorer's ABS R1MC-2D053-AS; on both logged 2024+ F-150s). The module's lane-centering
-  // status as ford_canfd_rx_checks has it, at 16; with firmware control BrakeSnData_3 as FORD_FIRMWARE_RX_CHECK has it,
-  // at 16
+  // status as ford_canfd_rx_checks has it, at 16, or at 8 where the module sends it so (SZ1C-14D003-AC, as
+  // logged): the length seen first is the one checked; with firmware control BrakeSnData_3 as FORD_FIRMWARE_RX_CHECK has
+  // it, at 16
   #define FORD_TRON_RX_CHECKS \
     {.msg = {{FORD_BrakeSysFeatures, 0, 16, 50U, .max_counter = 15U}, { 0 }, { 0 }}}, \
     {.msg = {{FORD_EngVehicleSpThrottle2, 0, 16, 50U, .ignore_checksum = true, .ignore_counter = true}, { 0 }, { 0 }}}, \
@@ -541,7 +542,8 @@ static safety_config ford_init(uint16_t param) {
     {.msg = {{FORD_EngVehicleSpThrottle, 0, 16, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
     {.msg = {{FORD_DesiredTorqBrk, 0, 16, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
     {.msg = {{FORD_Steering_Data_FD1, 0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
-    {.msg = {{FORD_Lane_Assist_Data3_FD1, 0, 16, 33U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+    {.msg = {{FORD_Lane_Assist_Data3_FD1, 0, 16, 33U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, \
+             {FORD_Lane_Assist_Data3_FD1, 0, 8, 33U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }}}, \
 
   static const RxCheck ford_tron_rx_checks[] = {
     FORD_TRON_RX_CHECKS
