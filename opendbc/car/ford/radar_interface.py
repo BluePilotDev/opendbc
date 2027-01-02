@@ -83,6 +83,7 @@ def _create_delphi_mrr_radar_can_parser(CP) -> CANParser:
   messages = [
     ("MRR_Header_InformationDetections", 33),
     ("MRR_Header_SensorCoverage", 33),
+    ("MRR_Header_AlignmentState", 33),  # BluePilot: the radar's own aim error, until commaai/opendbc#4281 brings it
   ]
 
   for i in range(1, DELPHI_MRR_RADAR_MSG_COUNT + 1):
@@ -238,6 +239,9 @@ class RadarInterface(RadarInterfaceBase):
       if valid:
         azimuth = msg[f"CAN_DET_AZIMUTH_{ii:02d}"]              # rad [-3.1416|3.13964]
         distRate = msg[f"CAN_DET_RANGE_RATE_{ii:02d}"]          # m/s [-128|127.984]
+        # BluePilot: take out the angle, rad, the radar says it is mounted off by, so a car straight ahead reads straight ahead
+        azimuth -= rcp.vl["MRR_Header_AlignmentState"]["CAN_AUTO_ALIGN_HANGLE"]
+        # End BluePilot
         dRel = cos(azimuth) * dist                              # m from front of car
         yRel = -sin(azimuth) * dist                             # in car frame's y axis, left is positive
 
