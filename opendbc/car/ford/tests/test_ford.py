@@ -222,6 +222,72 @@ class TestFordCarState(unittest.TestCase):  # BluePilot
     CI.update([(10_000_000, [CanData(addr, dat, bus)])])
     self.assertIsNone(getattr(CI.CS, "pscm_lc_state", None))
 
+  def test_lat_ctl_lim_stat_is_populated_from_can(self):
+    """The steering module's limit status (lat_ctl_lim_stat, read by classic angle mode):
+    0x3CC (Lane_Assist_Data3_FD1.LatCtlLim_D_Stat) on CAN FD, 0x417 (TrailerAid_Data2.LatCtlLim_D_Stat_417) on
+    2020-24 Explorer programs (reverting to 0 when stale or absent), and 0 on every other Ford."""
+    from opendbc.can import CANPacker
+    from opendbc.car import Bus
+    from opendbc.car.can_definitions import CanData
+    from opendbc.car.ford.carstate import PSCM_LIMIT_417_MAX_AGE_FRAMES
+    from opendbc.car.ford.interface import CarInterface
+    from opendbc.car.ford.values import DBC
+    from opendbc.bluepilot_lateral.core.strategy import DID_DATA_FILE, DID_STRATEGY
+    from opendbc.bluepilot_lateral.tests.harness import ford_fw_entries
+
+    def interface(car, module=None):
+      CP = CarInterface.get_non_essential_params(car)
+      if module is not None:
+        CP.carFw = ford_fw_entries({DID_STRATEGY: module[0].encode() + b"\x00" * 10, DID_DATA_FILE: module[1].encode() + b"\x00" * 9})
+      return CarInterface(CP, CarInterface.get_non_essential_params_sp(CP, car)), CANPacker(DBC[CP.carFingerprint][Bus.pt])
+
+    # CAN FD platforms (including 16-byte TRON): 0x3CC Lane_Assist_Data3_FD1.LatCtlLim_D_Stat
+    for car in (CAR.FORD_F_150_MK14, CAR.FORD_F_150_LIGHTNING_MK1, CAR.FORD_MUSTANG_MACH_E_MK1,
+                CAR.FORD_EXPEDITION_MK4, CAR.FORD_F_150_MK14_5):
+      with self.subTest(car=str(car)):
+        CI, packer = interface(car)
+        self.assertEqual(ford_state(CI).lat_ctl_lim_stat, 0)
+        CI.update([(0, [])])  # first update registers Lane_Assist_Data3_FD1 in CANParser
+        self.assertEqual(ford_state(CI).lat_ctl_lim_stat, 0)
+        t = 0
+        for limit in (0, 1, 2, 3, 0):
+          addr, dat, bus = packer.make_can_msg("Lane_Assist_Data3_FD1", 0, {"LatCtlSte_D_Stat": 2, "LatCtlLim_D_Stat": limit})
+          t += 10_000_000
+          CI.update([(t, [CanData(addr, dat, bus)])])
+          pscm_status = ford_state(CI).pscm_status
+          assert pscm_status is not None
+          self.assertEqual(ford_state(CI).lat_ctl_lim_stat, limit)
+          self.assertEqual(pscm_status.limit, limit)
+
+    # Classic CAN 0x417 Explorer program: tracks fresh TrailerAid_Data2.LatCtlLim_D_Stat_417 and reverts to 0 on age-out
+    CI, packer = interface(CAR.FORD_EXPLORER_MK6, ("L1MC-14D003-AL", "MB5C-14D007-BA"))
+    CI.update([(0, [])])
+    self.assertEqual(ford_state(CI).lat_ctl_lim_stat, 0)
+    t = 0
+    for limit in (1, 2, 3):
+      addr, dat, bus = packer.make_can_msg("TrailerAid_Data2", 0, {"LatCtlLim_D_Stat_417": limit, "LatCtlSte_D_Stat_417": 2})
+      t += 10_000_000
+      CI.update([(t, [CanData(addr, dat, bus)])])
+      self.assertEqual(ford_state(CI).lat_ctl_lim_stat, limit)
+    for _ in range(PSCM_LIMIT_417_MAX_AGE_FRAMES - 1):
+      t += 10_000_000
+      CI.update([(t, [])])
+      self.assertEqual(ford_state(CI).lat_ctl_lim_stat, 3)
+    t += 10_000_000
+    CI.update([(t, [])])
+    self.assertIsNone(ford_state(CI).pscm_limit)
+    self.assertEqual(ford_state(CI).lat_ctl_lim_stat, 0)
+
+    # Non-CAN FD, non-0x417 Fords stay at 0 even if 0x3CC or 0x417 carries nonzero values
+    for car, module in ((CAR.FORD_EXPLORER_MK6, ("P1MC-14D003-AA", "PB5C-14D007-NB")), (CAR.FORD_ESCAPE_MK4, None)):
+      with self.subTest(car=str(car), module=module):
+        CI, packer = interface(car, module)
+        CI.update([(0, [])])
+        addr_3cc, dat_3cc, bus_3cc = packer.make_can_msg("Lane_Assist_Data3_FD1", 0, {"LatCtlLim_D_Stat": 2})
+        addr_417, dat_417, bus_417 = packer.make_can_msg("TrailerAid_Data2", 0, {"LatCtlLim_D_Stat_417": 2})
+        CI.update([(10_000_000, [CanData(addr_3cc, dat_3cc, bus_3cc), CanData(addr_417, dat_417, bus_417)])])
+        self.assertEqual(ford_state(CI).lat_ctl_lim_stat, 0)
+
   def test_the_panda_reads_0x417_only_where_the_module_sends_it_there(self):
     """BluePilot's safety bit 0x100 (the panda reads the module's lane-centering status on 0x417, modes/ford.h): set
     at car init on the modules that send it there, never on CAN FD nor on another module"""
