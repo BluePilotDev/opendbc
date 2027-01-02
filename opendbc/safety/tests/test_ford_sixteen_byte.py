@@ -49,11 +49,13 @@ class TestFordSixteenByteMode(unittest.TestCase):
     self._receive_bus()
     self.assertTrue(self.safety.safety_config_valid())
 
-  def test_0x077_is_a_receive_check_only_with_firmware_control(self):
+  def test_0x077_is_a_receive_check_only_where_it_is_measured_on(self):
     # BluePilot: the brake module's compensated yaw rate (BrakeSnData_3, 0x077) is required, at 16 bytes, only with
-    # firmware control selected at car start (startup bit 6); without it (stock, or BluePilot's own lateral) the bus is
-    # valid without it, as on every other Ford
-    for param_sp, required in ((0, False), (int(FordSafetyFlagsSP.BP_LATERAL), False), (int(FordSafetyFlagsSP.BP_FIRMWARE), True)):
+    # firmware control selected at car start (startup bit 6), or BluePilot's own lateral with bit 12 (its 16-byte receive
+    # list, BluePilotDev/bluepilot-lateral#102); without them (stock, or BluePilot's own lateral without bit 12) the bus
+    # is valid without it, as on every other Ford
+    lateral, bit = int(FordSafetyFlagsSP.BP_LATERAL), int(FordSafetyFlagsSP.COMPENSATED_YAW)
+    for param_sp, required in ((0, False), (lateral, False), (int(FordSafetyFlagsSP.BP_FIRMWARE), True), (lateral | bit, True), (bit, False)):
       with self.subTest(param_sp=param_sp):
         self._start(param_sp)
         self._receive_bus(skip="BrakeSnData_3")

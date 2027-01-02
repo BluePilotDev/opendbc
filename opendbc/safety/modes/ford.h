@@ -186,10 +186,10 @@ static void ford_rx_hook(const CANPacket_t *msg) {
     UPDATE_VEHICLE_SPEED_2(filtered_pcm_speed);
   }
 
-  // BluePilot, firmware control only: update vehicle curvature from the compensated yaw rate, the one every PSCM run
-  // steers on (the ABS forms it from the RCM's yaw rate less the offset it learns). The RCM's yaw rate keeps its
-  // receive checks. Not 0x091: with the brake module's learnt offset the band on 0x091 drifts the truck. 0x077 is a
-  // receive check, so it reaches this hook, only with firmware control (ford_init's firmware lists)
+  // BluePilot, firmware control, and classic with startup bit 12 (BP_HOST_STATE.compensated_yaw): update vehicle curvature
+  // from the compensated yaw rate, the one every PSCM run steers on (the ABS forms it from the RCM's yaw rate less the
+  // offset it learns). The RCM's yaw rate keeps its receive checks. Not 0x091: with the brake module's learnt offset the
+  // band on 0x091 drifts the truck. 0x077 is a receive check, so it reaches this hook, only then (ford_init's 0x077 lists)
   if (msg_matches(msg, FORD_BrakeSnData_3, FORD_MAIN_BUS)) {
     // FIXME: safety can receive yaw before new vehicle speed, it should recompute meas on either received
     // Signal: VehYawComp_W_Actl
@@ -202,8 +202,8 @@ static void ford_rx_hook(const CANPacket_t *msg) {
   }
 
   // Update vehicle yaw rate
-  // BluePilot: not with firmware control (0x077, above), nor with BluePilot's own lateral's pinion source (ford_bpc_rx_hook)
-  if (msg_matches(msg, FORD_Yaw_Data_FD1, FORD_MAIN_BUS) && !BP_HOST_STATE.firmware && !BP_HOST_STATE.pinion_curvature) {
+  // BluePilot: not while 0x077 measures (above), nor with BluePilot's own lateral's pinion source (ford_bpc_rx_hook)
+  if (msg_matches(msg, FORD_Yaw_Data_FD1, FORD_MAIN_BUS) && !BP_HOST_STATE.compensated_yaw && !BP_HOST_STATE.pinion_curvature) {
     // FIXME: safety can receive yaw before new vehicle speed, it should recompute meas on either received
     // Signal: VehYaw_W_Actl
     // TODO: we should use the speed which results in the closest angle measurement to the desired angle
@@ -484,7 +484,8 @@ static safety_config ford_init(uint16_t param) {
     FORD_PINION_RX_CHECK
   };
 
-  // BluePilot: firmware control only (ford_bp_init), beside each of the above: the compensated yaw rate it measures on.
+  // BluePilot: firmware control, and classic with startup bit 12 (ford_bp_init's compensated_yaw), beside each of the
+  // above: the compensated yaw rate they measure on.
   // No counter or checksum; the quality flag is VehYawComp_W_Actl's no-value pattern. Every logged Ford sends it on bus
   // 0 at 50 Hz (193 vehicles, 11 platforms), and the Edge MK2 on a logged drive (PSCM K2GC-14D003-AJ, ABS
   // KG9C-2D053-DF); the Mondeo MK5 has no log. A Ford without it cannot engage with firmware control; it does not steer
@@ -649,7 +650,7 @@ static safety_config ford_init(uint16_t param) {
     } else {
       SET_RX_CHECKS(ford_pinion_rx_checks, ret);
     }
-  } else if (BP_HOST_STATE.firmware) {  // BluePilot: firmware control (never with the pinion source)
+  } else if (BP_HOST_STATE.compensated_yaw) {  // BluePilot: measured on 0x077, firmware control or classic's bit 12 (never with the pinion source)
     if (ford_canfd) {
       SET_RX_CHECKS(ford_canfd_firmware_rx_checks, ret);
 #ifdef ALLOW_DEBUG

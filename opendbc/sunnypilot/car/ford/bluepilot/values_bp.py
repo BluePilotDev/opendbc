@@ -2,8 +2,9 @@
 
 
 class FordSafetyFlagsBP:
-  """BluePilot Ford safety flags in the SP safety param. BluePilot allocates bits from 14 down, sunnypilot from 0 up.
-  Bit 15 is unusable (CarParamsSP.safetyParam is an Int16). Next free bit: 13."""
+  """BluePilot Ford safety flags in the SP safety param. BluePilot allocates bits from 14 down; the lateral library has
+  0-12 (bluepilot_lateral core/values_ext.py FordSafetyFlagsSP). Bit 15 is unusable (CarParamsSP.safetyParam is an
+  Int16). Next free bit: 13."""
   REGEN_BLEND = 1 << 14  # panda accepts propulsion requests down to REGEN_MIN_GAS
 
 
