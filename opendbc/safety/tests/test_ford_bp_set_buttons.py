@@ -25,6 +25,19 @@ class SetButtonsMixin(_Base):
           with self.subTest(allowed=allowed, button=button, bus=bus):
             self.assertEqual(allowed, self._tx(self.packer.make_can_msg_safety("Steering_Data_FD1", bus, {button: 1})))
 
+  def test_a_cancel_carrying_a_set_button_needs_controls_allowed(self):
+    # why openpilot's own cancel/resume/TJA frames don't replay a Set+/Set- the driver holds
+    # (drop_held_set_buttons in sunnypilot/car/ford/bluepilot/icbm.py): the cancel would be rejected with it
+    self._rx(self._pcm_status_msg(True))  # cruise engaged: a cancel alone is allowed
+    for allowed in (False, True):
+      self.safety.set_controls_allowed(allowed)
+      for button in SET_BUTTONS:
+        for bus in (0, 2):
+          with self.subTest(allowed=allowed, button=button, bus=bus):
+            cancel = {"CcAslButtnCnclPress": 1, button: 1}
+            self.assertEqual(allowed, self._tx(self.packer.make_can_msg_safety("Steering_Data_FD1", bus, cancel)))
+            self.assertTrue(self._tx(self._acc_button_msg(ford.Buttons.CANCEL, bus)))
+
 
 class TestFordCANFDStockSetButtons(SetButtonsMixin, ford.TestFordCANFDStockSafety):
   pass
